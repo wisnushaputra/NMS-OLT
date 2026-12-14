@@ -1,0 +1,152 @@
+@import "tailwindcss";
+
+:root {
+  --bg-sidebar: #E9EEF5;
+  --bg-page: #F1F4F8;
+  --bg-surface: #FAFBFD;
+  --bg-subtle: #EBF0F6;
+  --bg-hover: #EEF3F9;
+  --bg-selected: #E4EEF9;
+  --text-primary: #1A2433;
+  --text-secondary: #526175;
+  --border-strong: #9AA7B8;
+  --border-subtle: #D4DCE6;
+  --accent: #255EC9;
+  --accent-hover: #1E4FA8;
+  --accent-soft-bg: #E3ECF8;
+  --accent-soft-border: #B4CBE9;
+  --accent-text-on: #FFFFFF;
+  --accent-link: #255EC9;
+  --focus-ring: #255EC9;
+
+  --badge-online-bg: #EAF1ED;
+  --badge-online-fg: #264D3B;
+  --badge-online-border: #C2D4C9;
+
+  --badge-warn-bg: #F4EFE4;
+  --badge-warn-fg: #6E4C1E;
+  --badge-warn-border: #D9C8A9;
+
+  --badge-crit-bg: #F4E9E9;
+  --badge-crit-fg: #7A2E32;
+  --badge-crit-border: #D9BCBE;
+
+  --badge-off-bg: #ECEFF2;
+  --badge-off-fg: #44505C;
+  --badge-off-border: #CBD3DC;
+}
+
+html.dark {
+  --bg-sidebar: #111824;
+  --bg-page: #151D2B;
+  --bg-surface: #1B2434;
+  --bg-subtle: #161F2E;
+  --bg-hover: #212D40;
+  --bg-selected: #20314A;
+  --text-primary: #E6EDF7;
+  --text-secondary: #8E9DB5;
+  --border-strong: #34445C;
+  --border-subtle: #253145;
+  --accent: #2864D8;
+  --accent-hover: #3574EC;
+  --accent-soft-bg: #1D3557;
+  --accent-soft-border: #2E5488;
+  --accent-text-on: #FFFFFF;
+  --accent-link: #73B0FA;
+  --focus-ring: #73B0FA;
+
+  --badge-online-bg: #173028;
+  --badge-online-fg: #66CA93;
+  --badge-online-border: #244F3E;
+
+  --badge-warn-bg: #2E261A;
+  --badge-warn-fg: #E2B366;
+  --badge-warn-border: #564527;
+
+  --badge-crit-bg: #341D24;
+  --badge-crit-fg: #ED8288;
+  --badge-crit-border: #5E2E3A;
+
+  --badge-off-bg: #222B3B;
+  --badge-off-fg: #9BAAC0;
+  --badge-off-border: #36455E;
+}
+
+@layer base {
+  html {
+    color-scheme: light dark;
+    scrollbar-color: var(--border-strong) var(--bg-page);
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg-page);
+    color: var(--text-primary);
+    caret-color: var(--accent-link);
+    font-family: 'IBM Plex Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background-color: var(--accent);
+    color: var(--accent-text-on);
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--bg-page);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 4px;
+  }
+
+  .font-mono-telemetry {
+    font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  a[href]:not([aria-disabled='true']),
+  button:not(:disabled),
+  summary,
+  select:not(:disabled),
+  input[type='checkbox']:not(:disabled),
+  input[type='radio']:not(:disabled),
+  label[for],
+  [role='button']:not([aria-disabled='true']) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled,
+  [aria-disabled='true'] {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+.divide-y > :not(:last-child) {
+  border-color: var(--border-subtle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

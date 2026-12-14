@@ -1,0 +1,22 @@
+{
+  "name": "nms-olt-monorepo",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c cyan,green \"npm run dev --workspace=@nms-olt/api\" \"npm run dev --workspace=@nms-olt/web\"",
+    "build": "npm run build --workspace=@nms-olt/shared && npm run build --workspace=@nms-olt/olt-drivers && npm run build --workspace=@nms-olt/api && npm run build --workspace=@nms-olt/web",
+    "typecheck": "npm run typecheck --workspace=@nms-olt/shared && npm run typecheck --workspace=@nms-olt/olt-drivers && npm run typecheck --workspace=@nms-olt/api && npm run typecheck --workspace=@nms-olt/web",
+    "test": "vitest run",
+    "start": "npm run start --workspace=@nms-olt/api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}
