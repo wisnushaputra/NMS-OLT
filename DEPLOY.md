@@ -91,21 +91,22 @@ Untuk skala 10.000+ ONU dan akses beberapa staf NOC bersamaan, gunakan **Postgre
 
 ## Langkah 3: Hubungkan GitHub & Buat Application di Dokploy
 
-1. Hubungkan akun GitHub ke Dokploy (bila belum pernah):
-   - Di sidebar Dokploy, buka **Settings** -> **Git** -> **GitHub**.
-   - Ikuti wizard pembuatan **GitHub App** Dokploy dan berikan akses ke repository `wisnushaputra/NMS-OLT`.
-   *(Jika repository bersifat public atau memakai Git URL + PAT, bisa juga melalui menu **Git** di sumber repository.)*
-2. Kembali ke project `passnet-nms`, klik **Create Service** -> pilih **Application**.
-3. Isi detail application:
-   - **Name:** `nms-olt-app`
-4. Di tab **General** pada `nms-olt-app`:
-   - **Source / Provider:** pilih **GitHub**
-   - **Repository:** `wisnushaputra/NMS-OLT`
-   - **Branch:** `main`
-   - **Build Type:** pilih **Dockerfile**
+1. **Pilih metode sumber repository di Dokploy:**
+   - **Cara A (Provider `Git` - paling cepat untuk VM lokal):**
+     - Di `nms-olt-app` -> tab **General** -> **Provider**, pilih tab **Git**.
+     - **Repository URL:** `https://github.com/wisnushaputra/NMS-OLT.git` (bila repo *Private*, gunakan `https://<GITHUB_PAT>@github.com/wisnushaputra/NMS-OLT.git`).
+     - **Branch:** `main`
+     - **Build Path:** `/`
+   - **Cara B (Provider `GitHub` App):**
+     - Di sidebar Dokploy, buka **Settings** -> **Git** -> **GitHub** dan install GitHub App Dokploy (pastikan di `https://github.com/settings/installations` akses repository `wisnushaputra/NMS-OLT` dicentang).
+     - Pilih **Repository:** `wisnushaputra/NMS-OLT`, **Branch:** `main`.
+2. Kembali ke project `passnet-nms`, klik **Create Service** -> pilih **Application**, beri nama `nms-olt-app`.
+3. Pada tab **General** bagian **Build Type**, pilih **Dockerfile**:
    - **Dockerfile Path:** `./Dockerfile`
-   - **Docker Context Path:** `.` (titik / root repository)
-5. Simpan konfigurasi Source & Build.
+   - **Docker Context Path:** `.`
+   - **Docker Build Stage:** *(kosongkan)*
+   - **Watch Paths:** *(kosongkan)*
+4. Klik **Save**.
 
 ---
 
@@ -192,13 +193,63 @@ Ada dua cara mengakses dashboard NMS dari jaringan kantor/NOC:
 
 ---
 
-## Langkah 7: Aktifkan Auto-Deploy dari GitHub
+## Langkah 7: Aktifkan Auto-Deploy Menggunakan Provider Git
 
-Agar setiap kali Anda update kode dan `git push origin main`, Dokploy otomatis mem-build ulang dan memperbarui aplikasi di VM:
+Pada Dokploy, **Provider `Git`** memicu auto-deploy melalui **Webhook URL**. Pilih cara sesuai kondisi jaringan VM Anda:
 
-1. Di `nms-olt-app` pada Dokploy, buka tab **General**.
-2. Aktifkan toggle **Auto Deploy** (pastikan GitHub App / webhook repository `wisnushaputra/NMS-OLT` sudah terhubung dari Langkah 3).
-   *(Jika VM berada di belakang NAT dan tidak bisa menerima webhook dari internet GitHub, Anda tetap bisa menekan tombol **Redeploy** di Dokploy atau memicu **Webhook URL** Dokploy secara lokal lewat cron/script.)*
+### Kondisi 1: Dokploy Punya Domain / URL Publik (atau Cloudflare Tunnel)
+Jika panel Dokploy bisa diakses dari internet:
+
+1. Di `nms-olt-app` pada Dokploy -> buka tab **General** (atau **Deployments**), aktifkan **Auto Deploy**, lalu salin **Webhook URL** (contoh: `https://dokploy.domainanda.com/api/deploy/<TOKEN>`).
+2. Buka GitHub repository `https://github.com/wisnushaputra/NMS-OLT` -> **Settings** -> **Webhooks** -> **Add webhook**:
+   - **Payload URL:** tempel Webhook URL dari Dokploy.
+   - **Content type:** `application/json`.
+   - **Which events would you like to trigger this webhook?:** pilih **Just the push event**.
+   - Centang **Active** -> klik **Add webhook**.
+3. Setiap kali Anda menjalankan `git push origin main`, GitHub otomatis mengirim webhook dan Dokploy langsung men-deploy versi terbaru.
+
+### Kondisi 2: VM Hanya Menggunakan IP Lokal LAN (Tidak Dibuka ke Internet)
+GitHub tidak dapat menembak webhook ke IP privat (`192.168.x.x` / `10.x.x.x`). Agar VM tetap aman tanpa membuka port ke internet, gunakan **cron polling** di VM yang memantau commit baru di GitHub lalu memanggil webhook Dokploy secara lokal:
+
+1. Di `nms-olt-app` pada Dokploy -> aktifkan **Auto Deploy** lalu salin **Webhook URL** lokalnya (mis. `http://127.0.0.1:3000/api/deploy/<TOKEN>`).
+2. Buat skrip `/usr/local/bin/nms-auto-deploy.sh` di VM Linux:
+   ```bash
+   sudo tee /usr/local/bin/nms-auto-deploy.sh > /dev/null <<'EOF'
+   #!/usr/bin/env bash
+   set -euo pipefail
+
+   REPO_URL="https://github.com/wisnushaputra/NMS-OLT.git"
+   BRANCH="main"
+   WEBHOOK_URL="http://127.0.0.1:3000/api/deploy/<GANTI_TOKEN_DOKPLOY>"
+   STATE_FILE="/var/tmp/nms-olt-last-sha"
+
+   # Jika repo private, gunakan:
+   # REPO_URL="https://<GITHUB_PAT>@github.com/wisnushaputra/NMS-OLT.git"
+
+   LATEST_SHA=$(git ls-remote "$REPO_URL" "refs/heads/$BRANCH" | awk '{print $1}')
+   [ -z "$LATEST_SHA" ] && exit 0
+
+   LAST_SHA=""
+   [ -f "$STATE_FILE" ] && LAST_SHA=$(cat "$STATE_FILE")
+
+   if [ "$LATEST_SHA" != "$LAST_SHA" ]; then
+     echo "$LATEST_SHA" > "$STATE_FILE"
+     curl -fsS -X POST "$WEBHOOK_URL" > /dev/null
+     logger -t nms-auto-deploy "Triggered Dokploy deploy for commit $LATEST_SHA"
+   fi
+   EOF
+
+   sudo chmod +x /usr/local/bin/nms-auto-deploy.sh
+   ```
+3. Uji jalankan manual sekali untuk memastikan webhook terpicu:
+   ```bash
+   /usr/local/bin/nms-auto-deploy.sh
+   ```
+4. Jadwalkan otomatis tiap 2 menit lewat `crontab -e`:
+   ```cron
+   */2 * * * * /usr/local/bin/nms-auto-deploy.sh
+   ```
+   Setiap kali ada `git push origin main` baru, maksimal 2 menit kemudian Dokploy otomatis rebuild dan deploy aplikasi.
 
 ---
 

@@ -1,3 +1,6 @@
+import type { DriverSyncResult, OltDriver } from '@nms-olt/olt-drivers';
+import { detectDuplicates, extractEffectivePppoeUsername, type OltBrand, type OnuStatus } from '@nms-olt/shared';
+import { eq } from 'drizzle-orm';
 import { afterAll, describe, expect, it } from 'vitest';
 import { loadConfig } from '../config.js';
 import { createDbContext } from '../db/client.js';
@@ -270,5 +273,208 @@ describe('PGlite Drizzle schema & OltRepository', () => {
     const second = await syncService.syncOltInventory(olt.id);
     expect(second.ok).toBe(true);
     expect(second.onuCount).toBe(first.onuCount);
+  });
+
+  it('prunes ONUs deleted on OLT (clearing duplicate SN), resets WAN on SN swap, and skips prune on partial scan', async () => {
+    const cfg = loadConfig({ pgliteDataDir: 'memory://', disableScheduler: true });
+    const ctx = await createDbContext(cfg);
+    dbContexts.push(ctx);
+    await ensureSchema(ctx);
+
+    const repo = new OltRepository(ctx.db, cfg.appSecret);
+    const olt = await repo.create({
+      name: 'OLT-PRUNE-01',
+      brand: 'zte',
+      modelProfile: 'zte_c6xx',
+      host: '10.10.10.61',
+      syncMode: 'hybrid',
+      snmpPort: 161,
+      snmpVersion: '2c',
+      snmpCommunity: 'passnetro',
+      telnetPort: 23,
+      pollIntervalSec: 300,
+      enableBgWanIp: true,
+      enabled: true
+    });
+
+    let nextResult: DriverSyncResult = {
+      protocolUsed: 'snmp',
+      warnings: [],
+      onus: [
+        {
+          onuKey: '1/1/1:1',
+          frame: 1,
+          slot: 1,
+          port: 1,
+          onuNumber: 1,
+          name: 'Customer A',
+          description: 'cust-a',
+          serialNumber: 'ZTEGDUPSN001',
+          rxPowerDbm: -19.5,
+          txPowerDbm: 2.0,
+          oltRxPowerDbm: -20.5,
+          remoteIp: '10.251.0.10',
+          wanInterfaces: [
+            {
+              wanIndex: 1,
+              mode: 'PPPoE',
+              username: 'olduser@pass.net.id',
+              password: 'pw',
+              serviceName: null,
+              status: 'connected',
+              cvlan: 100,
+              svlan: null,
+              currentIp: '10.251.0.10',
+              currentMask: '255.255.255.255',
+              currentGateway: null,
+              hostName: null,
+              macAddress: null,
+              ipHostId: 1
+            }
+          ],
+          status: 'ONLINE',
+          rawStatus: 'working',
+          lastDownCause: null
+        },
+        {
+          onuKey: '1/1/2:2',
+          frame: 1,
+          slot: 2,
+          port: 2,
+          onuNumber: 2,
+          name: 'Customer Duplicate Old',
+          description: 'cust-old',
+          serialNumber: 'ZTEGDUPSN001',
+          rxPowerDbm: null,
+          txPowerDbm: null,
+          oltRxPowerDbm: null,
+          status: 'OFFLINE',
+          rawStatus: 'offline',
+          lastDownCause: 'LOSi'
+        }
+      ]
+    };
+
+    const fakeDriver: OltDriver = {
+      testConnection: async () => ({
+        ok: true,
+        snmpOk: true,
+        telnetOk: true,
+        details: ['OK'],
+        durationMs: 1
+      }),
+      fetchInventory: async () => nextResult,
+      fetchSingleOnu: async (onuKey) => ({ protocolUsed: 'telnet', onu: { onuKey } }),
+      fetchWanIpBatch: async () => new Map()
+    };
+
+    const syncService = new SyncService(
+      ctx.db,
+      repo,
+      new OltPriorityQueue(),
+      new HistoryService(ctx.db),
+      () => fakeDriver
+    );
+
+    const checkDuplicatesCount = async () => {
+      const rows = await ctx.db.select().from(onus).where(eq(onus.oltId, olt.id));
+      return detectDuplicates(
+        rows.map((r) => ({
+          id: r.id,
+          oltId: r.oltId,
+          oltName: olt.name,
+          oltBrand: olt.brand as OltBrand,
+          onuKey: r.onuKey,
+          name: r.name || null,
+          description: r.description || null,
+          serialNumber: r.serialNumber || null,
+          pppoeUsername: extractEffectivePppoeUsername(r.wanInterfacesJson, r.description),
+          remoteIp: r.remoteIp,
+          rxPowerDbm: r.rxPowerDbm,
+          status: r.status as OnuStatus
+        }))
+      );
+    };
+
+    // 1. Initial sync has 2 ONUs sharing SN ZTEGDUPSN001
+    await syncService.syncOltInventory(olt.id);
+    const dupBefore = await checkDuplicatesCount();
+    expect(dupBefore.summary.byField.serial_number).toBe(1);
+
+    // 2. Manual deletion of 1/1/2:2 on OLT, re-sync (even with optical Rx walk warning) -> duplicate clears!
+    nextResult = {
+      protocolUsed: 'snmp',
+      warnings: ['SNMP optical Rx walk skipped: timeout'],
+      onus: [nextResult.onus[0]!]
+    };
+    const syncAfterDelete = await syncService.syncOltInventory(olt.id);
+    expect(syncAfterDelete.ok).toBe(true);
+    expect(syncAfterDelete.message).toContain('1 ONU terhapus di OLT dibersihkan');
+
+    const rowsAfterDelete = await ctx.db.select().from(onus).where(eq(onus.oltId, olt.id));
+    expect(rowsAfterDelete).toHaveLength(1);
+    expect(rowsAfterDelete[0]?.onuKey).toBe('1/1/1:1');
+
+    const dupAfter = await checkDuplicatesCount();
+    expect(dupAfter.summary.byField.serial_number).toBe(0);
+
+    // 3. Partial scan warning (e.g. Slot skip) or empty scan must NOT prune remaining ONUs
+    nextResult = {
+      protocolUsed: 'telnet',
+      warnings: ['Slot 0/1 skip: timeout'],
+      onus: [
+        {
+          onuKey: '1/1/3:1',
+          frame: 1,
+          slot: 3,
+          port: 1,
+          onuNumber: 1,
+          name: 'Other Slot ONU',
+          description: '',
+          serialNumber: 'ZTEGOTHER01',
+          rxPowerDbm: -20.0,
+          txPowerDbm: null,
+          oltRxPowerDbm: null,
+          status: 'ONLINE',
+          rawStatus: 'working',
+          lastDownCause: null
+        }
+      ]
+    };
+    await syncService.syncOltInventory(olt.id);
+    const rowsAfterPartial = await ctx.db.select().from(onus).where(eq(onus.oltId, olt.id));
+    expect(rowsAfterPartial.map((r) => r.onuKey).sort()).toEqual(['1/1/1:1', '1/1/3:1']);
+
+    // 4. Replacing modem SN at 1/1/1:1 without explicit WAN clears old remoteIp & PPPoE credentials
+    nextResult = {
+      protocolUsed: 'snmp',
+      warnings: [],
+      onus: [
+        {
+          onuKey: '1/1/1:1',
+          frame: 1,
+          slot: 1,
+          port: 1,
+          onuNumber: 1,
+          name: 'Customer A New Modem',
+          description: 'cust-a-new',
+          serialNumber: 'ZTEGNEW0002',
+          rxPowerDbm: -18.2,
+          txPowerDbm: null,
+          oltRxPowerDbm: null,
+          status: 'ONLINE',
+          rawStatus: 'working',
+          lastDownCause: null
+        },
+        nextResult.onus[0]!
+      ]
+    };
+    await syncService.syncOltInventory(olt.id);
+    const swapped = (await ctx.db.select().from(onus).where(eq(onus.oltId, olt.id))).find(
+      (r) => r.onuKey === '1/1/1:1'
+    );
+    expect(swapped?.serialNumber).toBe('ZTEGNEW0002');
+    expect(swapped?.remoteIp).toBeNull();
+    expect(swapped?.wanInterfacesJson).toEqual([]);
   });
 });

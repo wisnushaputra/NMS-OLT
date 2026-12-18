@@ -160,8 +160,14 @@ export class ZteDriver implements OltDriver {
       const [names, descs, sns, states] = await Promise.all([
         snmp.subtreeWalk(oids.onuName),
         snmp.subtreeWalk(oids.onuDesc).catch(() => []),
-        snmp.subtreeWalk(oids.onuSn).catch(() => []),
-        snmp.subtreeWalk(oids.onuPhaseState).catch(() => [])
+        snmp.subtreeWalk(oids.onuSn).catch((err) => {
+          warnings.push(`SNMP serial walk skipped: ${(err as Error).message}`);
+          return [];
+        }),
+        snmp.subtreeWalk(oids.onuPhaseState).catch((err) => {
+          warnings.push(`SNMP status walk skipped: ${(err as Error).message}`);
+          return [];
+        })
       ]);
 
       for (const vb of names) {

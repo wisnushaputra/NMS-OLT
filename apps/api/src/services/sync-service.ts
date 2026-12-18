@@ -1,4 +1,4 @@
-import { createOltDriver, type DriverOnuRecord } from '@nms-olt/olt-drivers';
+import { createOltDriver, type DriverOnuRecord, type OltDriver, type OltDriverConfig } from '@nms-olt/olt-drivers';
 import {
   classifyOpticalPower,
   shouldRecordOpticalSample,
@@ -9,7 +9,7 @@ import {
   type OnuStatus,
   type SyncMode
 } from '@nms-olt/shared';
-import { and, asc, eq, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { AppDb } from '../db/client.js';
 import { olts, onus, syncLogs } from '../db/schema.js';
 import { HistoryService, type OpticalSampleInsert, type StatusEventInsert } from './history-service.js';
@@ -23,7 +23,8 @@ export class SyncService {
     private readonly db: AppDb,
     private readonly oltRepo: OltRepository,
     public readonly queue: OltPriorityQueue,
-    private readonly historyService: HistoryService
+    private readonly historyService: HistoryService,
+    private readonly driverFactory: (cfg: OltDriverConfig) => OltDriver = createOltDriver
   ) {}
 
   async testConnection(oltId: number): Promise<ConnectionTestResult> {
@@ -31,7 +32,7 @@ export class SyncService {
     if (!row) {
       throw new Error('OLT tidak ditemukan');
     }
-    const driver = createOltDriver(this.oltRepo.toDriverConfig(row));
+    const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
     return this.queue.enqueue(oltId, 'HIGH', () => driver.testConnection());
   }
 
@@ -66,7 +67,7 @@ export class SyncService {
       .returning({ id: syncLogs.id });
 
     try {
-      const driver = createOltDriver(this.oltRepo.toDriverConfig(row));
+      const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
       const execSync = () => driver.fetchInventory();
       const result =
         row.syncMode === 'telnet_only'
@@ -74,14 +75,24 @@ export class SyncService {
           : await execSync();
 
       const now = new Date();
-      await this.upsertOnus(oltId, result.onus, now);
+      // Only prune missing ONUs when the inventory scan returned data cleanly without partial/skipped slots.
+      const hasIncompleteInventoryWarning = result.warnings.some(
+        (w) =>
+          !w.startsWith('SNMP optical Rx walk skipped:') &&
+          !w.startsWith('Optical power scan warning:')
+      );
+      const removedCount = await this.upsertOnus(oltId, result.onus, now, {
+        pruneMissing: result.onus.length > 0 && !hasIncompleteInventoryWarning
+      });
 
       const durationMs = Date.now() - startedAt.getTime();
       const status = result.warnings.length > 0 ? 'partial' : 'success';
+      const cleanupNote =
+        removedCount > 0 ? `, ${removedCount} ONU terhapus di OLT dibersihkan` : '';
       const message =
         result.warnings.length > 0
-          ? `Sinkronisasi selesai (${result.onus.length} ONU) dengan catatan: ${result.warnings.join('; ')}`
-          : `Sinkronisasi selesai (${result.onus.length} ONU).`;
+          ? `Sinkronisasi selesai (${result.onus.length} ONU${cleanupNote}) dengan catatan: ${result.warnings.join('; ')}`
+          : `Sinkronisasi selesai (${result.onus.length} ONU${cleanupNote}).`;
 
       await this.db
         .update(olts)
@@ -153,8 +164,13 @@ export class SyncService {
     }
   }
 
-  private async upsertOnus(oltId: number, items: DriverOnuRecord[], now: Date): Promise<void> {
-    if (items.length === 0) return;
+  private async upsertOnus(
+    oltId: number,
+    items: DriverOnuRecord[],
+    now: Date,
+    options: { pruneMissing?: boolean } = {}
+  ): Promise<number> {
+    if (items.length === 0) return 0;
 
     // PostgreSQL rejects multi-row ON CONFLICT DO UPDATE if two rows in the same batch share (olt_id, onu_key).
     const dedupedMap = new Map<string, DriverOnuRecord>();
@@ -238,9 +254,21 @@ export class SyncService {
             rxPowerDbm: sql`COALESCE(excluded.rx_power_dbm, ${onus.rxPowerDbm})`,
             txPowerDbm: sql`COALESCE(excluded.tx_power_dbm, ${onus.txPowerDbm})`,
             oltRxPowerDbm: sql`COALESCE(excluded.olt_rx_power_dbm, ${onus.oltRxPowerDbm})`,
-            remoteIp: sql`COALESCE(excluded.remote_ip, ${onus.remoteIp})`,
-            wanInterfacesJson: sql`CASE WHEN jsonb_array_length(excluded.wan_interfaces_json) > 0 THEN excluded.wan_interfaces_json ELSE ${onus.wanInterfacesJson} END`,
-            wanIpUpdatedAt: sql`COALESCE(excluded.wan_ip_updated_at, ${onus.wanIpUpdatedAt})`,
+            remoteIp: sql`CASE
+              WHEN excluded.remote_ip IS NOT NULL THEN excluded.remote_ip
+              WHEN ${onus.serialNumber} <> '' AND excluded.serial_number <> '' AND UPPER(REPLACE(excluded.serial_number, '-', '')) <> UPPER(REPLACE(${onus.serialNumber}, '-', '')) THEN NULL
+              ELSE ${onus.remoteIp}
+            END`,
+            wanInterfacesJson: sql`CASE
+              WHEN jsonb_array_length(excluded.wan_interfaces_json) > 0 THEN excluded.wan_interfaces_json
+              WHEN ${onus.serialNumber} <> '' AND excluded.serial_number <> '' AND UPPER(REPLACE(excluded.serial_number, '-', '')) <> UPPER(REPLACE(${onus.serialNumber}, '-', '')) THEN '[]'::jsonb
+              ELSE ${onus.wanInterfacesJson}
+            END`,
+            wanIpUpdatedAt: sql`CASE
+              WHEN excluded.wan_ip_updated_at IS NOT NULL THEN excluded.wan_ip_updated_at
+              WHEN ${onus.serialNumber} <> '' AND excluded.serial_number <> '' AND UPPER(REPLACE(excluded.serial_number, '-', '')) <> UPPER(REPLACE(${onus.serialNumber}, '-', '')) THEN NULL
+              ELSE ${onus.wanIpUpdatedAt}
+            END`,
             status: sql`excluded.status`,
             rawStatus: sql`excluded.raw_status`,
             lastDownCause: sql`excluded.last_down_cause`,
@@ -295,6 +323,23 @@ export class SyncService {
     }
 
     await this.historyService.insertBatch(samplesToInsert, eventsToInsert);
+
+    let removedCount = 0;
+    if (options.pruneMissing) {
+      const staleIds = existingRows
+        .filter((r) => !dedupedMap.has(r.onuKey))
+        .map((r) => r.id);
+
+      for (let i = 0; i < staleIds.length; i += chunkSize) {
+        const idChunk = staleIds.slice(i, i + chunkSize);
+        await this.db
+          .delete(onus)
+          .where(and(eq(onus.oltId, oltId), inArray(onus.id, idChunk)));
+      }
+      removedCount = staleIds.length;
+    }
+
+    return removedCount;
   }
 
   async runWanIpBatch(oltId: number, batchSize = 10): Promise<number> {
@@ -318,7 +363,7 @@ export class SyncService {
 
     if (candidates.length === 0) return 0;
 
-    const driver = createOltDriver(this.oltRepo.toDriverConfig(row));
+    const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
     const startedAt = new Date();
     let updatedCount = 0;
 
@@ -390,7 +435,7 @@ export class SyncService {
     }
 
     const { onu, olt } = existingRow;
-    const driver = createOltDriver(this.oltRepo.toDriverConfig(olt));
+    const driver = this.driverFactory(this.oltRepo.toDriverConfig(olt));
     const startedAt = new Date();
 
     const single = await this.queue.enqueue(olt.id, 'HIGH', () =>
