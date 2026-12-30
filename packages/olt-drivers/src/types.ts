@@ -60,9 +60,29 @@ export interface DriverSingleOnuResult {
   onu: Partial<DriverOnuRecord> & { onuKey: string };
 }
 
+export interface DriverUnconfiguredOnu {
+  frame: number;
+  slot: number;
+  port: number;
+  serialNumber: string;
+  model: string | null;
+}
+
 export interface OltDriver {
   testConnection(): Promise<ConnectionTestResult>;
   fetchInventory(): Promise<DriverSyncResult>;
+  /**
+   * Light status-only sync (SNMP modes only). `needsOptical` selects ONUs whose optical level is
+   * read as well, e.g. those that just came back online.
+   */
+  fetchStatus?(needsOptical: (onuKey: string) => boolean): Promise<DriverSyncResult>;
+  /** Modems visible on a PON port but not provisioned yet (Telnet, read-only). */
+  fetchUnconfiguredOnus?(): Promise<DriverUnconfiguredOnu[]>;
+  /**
+   * Restarts one customer modem, never the OLT. Refuses when the device at `onuKey` is not the
+   * expected serial number or is not online.
+   */
+  restartOnu?(onuKey: string, expectedSerial: string): Promise<void>;
   fetchSingleOnu(onuKey: string): Promise<DriverSingleOnuResult>;
   fetchWanIpBatch(onuKeys: string[]): Promise<Map<string, DriverWanIpResult>>;
 }

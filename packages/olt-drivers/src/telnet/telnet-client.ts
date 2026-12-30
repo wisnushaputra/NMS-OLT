@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { recordCommand } from '../command-trace.js';
 
 const IAC = 255;
 const DONT = 254;
@@ -15,6 +16,13 @@ function stripAnsiAndControl(input: string): string {
     .replace(/\r/g, '');
 }
 
+const lastLine = (text: string): string => text.slice(text.lastIndexOf('\n') + 1).trim();
+
+/** The OLT rejected the credentials. Retrying unchanged gets the account (or our IP) locked. */
+export class TelnetAuthError extends Error {
+  override readonly name = 'TelnetAuthError';
+}
+
 export interface TelnetClientOptions {
   host: string;
   port?: number;
@@ -25,6 +33,7 @@ export class TelnetClient {
   private socket: net.Socket | null = null;
   private buffer = '';
   private closed = false;
+  private prompt = '';
   private readonly host: string;
   private readonly port: number;
   private readonly connectTimeoutMs: number;
@@ -157,6 +166,7 @@ export class TelnetClient {
   }
 
   async login(username: string, password: string, enablePassword?: string | null): Promise<void> {
+    recordCommand('(login Telnet, username dan password tidak dicatat)');
     await this.waitForPattern(/(?:username|user name|login)\s*:\s*$/im, 10000);
     this.writeLine(username);
 
@@ -170,17 +180,28 @@ export class TelnetClient {
       );
     }
     if (!/(?:password|user password)\s*:/i.test(afterUser)) {
-      throw new Error('Username Telnet ditolak oleh OLT');
+      throw new TelnetAuthError('Username Telnet ditolak oleh OLT');
     }
 
     this.writeLine(password);
 
-    const postLogin = await this.waitForPattern(/(?:[>#]\s*$|password|login failed|invalid)/im, 10000);
+    const postLogin = await this.waitForPattern(/(?:[>#]\s*$|password|login failed|invalid|locked|upper limit)/im, 10000);
+    // Huawei: "Reenter times have reached the upper limit." The credentials are fine.
+    if (/upper limit/i.test(postLogin)) {
+      throw new Error(
+        'Akun Telnet ini sedang dipakai sesi lain dan OLT membatasi jumlah sesi per akun. Tutup sesi tersebut atau pakai akun khusus untuk NMS.'
+      );
+    }
+    if (/locked/i.test(postLogin)) {
+      throw new TelnetAuthError('Akun Telnet sedang dikunci oleh OLT');
+    }
     if (/(?:login failed|invalid|incorrect)/i.test(postLogin)) {
-      throw new Error('Telnet authentication failed');
+      throw new TelnetAuthError('Telnet authentication failed');
     }
 
+    this.prompt = lastLine(postLogin);
     if (/enable/i.test(postLogin) || />\s*$/.test(postLogin.trim())) {
+      this.record('enable');
       this.writeLine('enable');
       const afterEnable = await this.waitForPattern(/(?:password\s*:|[>#]\s*$)/im, 8000);
       if (/password\s*:/i.test(afterEnable)) {
@@ -188,9 +209,18 @@ export class TelnetClient {
           throw new Error('Telnet enable password required but not configured');
         }
         this.writeLine(enablePassword);
-        await this.waitForPattern(/#\s*$/m, 8000);
+        this.prompt = lastLine(await this.waitForPattern(/#\s*$/m, 8000));
+      } else {
+        this.prompt = lastLine(afterEnable);
       }
     }
+  }
+
+  /** Records a command behind the prompt it was typed at, as it would look in a terminal. */
+  private record(command: string): void {
+    recordCommand(this.prompt ? `${this.prompt} ${command}` : command);
+    // Unknown until the OLT answers; a timed-out command must not leave an old prompt behind.
+    this.prompt = '';
   }
 
   async exec(command: string, timeoutMs = 15000): Promise<string> {
@@ -199,6 +229,7 @@ export class TelnetClient {
     }
 
     this.buffer = '';
+    this.record(command);
     this.writeLine(command);
 
     const chunks: string[] = [];
@@ -237,6 +268,7 @@ export class TelnetClient {
 
     const full = chunks.join('');
     const lines = full.split('\n');
+    this.prompt = lastLine(full);
     // Drop echoed command on first line and trailing prompt line
     if (lines.length > 0 && lines[0]?.includes(command.slice(0, 20))) {
       lines.shift();
@@ -247,6 +279,35 @@ export class TelnetClient {
     return lines.join('\n').trim();
   }
 
+  /** The CLI prompt after the last command; shows which mode the session is in. */
+  get lastPrompt(): string {
+    return this.prompt;
+  }
+
+  /**
+   * Runs a command that asks for confirmation and answers yes once. Unlike exec(), it only accepts
+   * output that follows the command's own echo, so a late earlier prompt is not taken for success.
+   */
+  async execConfirmed(command: string, timeoutMs = 15000): Promise<string> {
+    const echo = command.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const question = /(\[yes\/no\]|\(yes\/no\)|\(y\/n\)|\[y\/n\])[^\n]*$/i;
+    const prompt = /^\S[^\r\n]{0,60}[>#]\s*$/m;
+
+    this.buffer = '';
+    this.record(command);
+    this.writeLine(command);
+    const first = await this.waitForPattern(
+      new RegExp(`${echo}[\\s\\S]*(?:${question.source}|\\n\\S[^\\r\\n]{0,60}[>#]\\s*$)`, 'i'),
+      timeoutMs
+    );
+    const asked = question.exec(first);
+    if (!asked) return first;
+    const answer = /yes/i.test(asked[1]!) ? 'yes' : 'y';
+    recordCommand(`${lastLine(first)} ${answer}`);
+    this.writeLine(answer);
+    return first + (await this.waitForPattern(prompt, timeoutMs));
+  }
+
   close(): void {
     const sock = this.socket;
     if (sock) {
@@ -255,6 +316,7 @@ export class TelnetClient {
       this.closed = true;
       try {
         if (!wasClosed) {
+          this.record('quit');
           sock.write('quit\r\n');
           sock.end();
         }

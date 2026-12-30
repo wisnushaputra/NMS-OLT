@@ -1,4 +1,5 @@
 import { normalizeHuaweiStatus, parseOnuKey, type OnuStatus, type WanInterfaceInfo } from '@nms-olt/shared';
+import type { DriverUnconfiguredOnu } from '../types.js';
 import { isValidNonZeroIpv4 } from './zte-parser.js';
 
 export const DEFAULT_HUAWEI_ONT_INFO_TEMPLATE = 'display ont info {f} {s} {p} {onu}';
@@ -300,10 +301,12 @@ export function parseHuaweiWanInfoOutput(raw: string): WanInterfaceInfo[] {
       return val;
     };
 
-    const mode = cleanVal(getField('Connection type')) || cleanVal(getField('Mode')) || 'PPPoE';
+    const mode =
+      cleanVal(getField('IPv4 access type')) || cleanVal(getField('Connection type')) || cleanVal(getField('Mode')) || 'PPPoE';
     const username = cleanVal(getField('User name')) || cleanVal(getField('Username'));
     const password = cleanVal(getField('Password'));
     const status =
+      cleanVal(getField('IPv4 Connection status')) ||
       cleanVal(getField('Link status')) || cleanVal(getField('Status')) || 'unknown';
     const vlanRaw = cleanVal(getField('Manage VLAN')) || cleanVal(getField('VLAN'));
     const ipRaw = cleanVal(getField('IPv4 address')) || cleanVal(getField('IP address'));
@@ -330,6 +333,38 @@ export function parseHuaweiWanInfoOutput(raw: string): WanInterfaceInfo[] {
   }
 
   return wans;
+}
+
+/** Parses `display ont autofind all`; throws on unrecognised output instead of reporting no modems. */
+export function parseHuaweiAutofindOutput(raw: string): DriverUnconfiguredOnu[] {
+  const found: DriverUnconfiguredOnu[] = [];
+  for (const block of raw.split(/(?=^[ \t]*Number[ \t]*:)/im)) {
+    const field = (label: string): string =>
+      new RegExp(`^[ \\t]*${label}[ \\t]*:[ \\t]*(.*)$`, 'im').exec(block)?.[1]?.trim() ?? '';
+    const pon = /^(\d+)\s*\/\s*(\d+)\s*\/\s*(\d+)$/.exec(field('F\\/S\\/P'));
+    const { serialNumber } = parseHuaweiSerialField(field('Ont SN'));
+    if (!pon || !serialNumber) continue;
+    const model = field('Ont Equipment ?ID');
+    found.push({
+      frame: Number(pon[1]),
+      slot: Number(pon[2]),
+      port: Number(pon[3]),
+      serialNumber,
+      model: model && model !== '-' ? model : null
+    });
+  }
+  if (found.length === 0 && !/do(?:es)? not exist/i.test(raw)) {
+    throw new Error(`Keluaran daftar modem belum terkonfigurasi tidak dikenali: "${raw.slice(0, 120)}"`);
+  }
+  return found;
+}
+
+/** The customer's Internet WAN wins over management WANs (TR-069, VoIP), then connected over not. */
+export function pickHuaweiWanIp(wans: WanInterfaceInfo[]): string | null {
+  const score = (w: WanInterfaceInfo) =>
+    (/internet/i.test(w.serviceName ?? '') ? 2 : 0) + (w.status === 'connected' ? 1 : 0);
+  const [best] = wans.filter((w) => w.currentIp).sort((a, b) => score(b) - score(a));
+  return best?.currentIp ?? null;
 }
 
 // Huawei MA56xx / MA58xx GPON OIDs (1.3.6.1.4.1.2011.6.128.1.1.2)

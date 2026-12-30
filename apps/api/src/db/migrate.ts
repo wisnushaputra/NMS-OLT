@@ -60,6 +60,24 @@ CREATE INDEX IF NOT EXISTS onus_olt_pon_idx ON onus (olt_id, frame, slot, port);
 CREATE INDEX IF NOT EXISTS onus_olt_rx_idx ON onus (olt_id, rx_power_dbm);
 CREATE INDEX IF NOT EXISTS onus_wan_bg_idx ON onus (olt_id, status, wan_ip_updated_at, id);
 
+CREATE TABLE IF NOT EXISTS unconfigured_onus (
+  id SERIAL PRIMARY KEY,
+  olt_id INTEGER NOT NULL REFERENCES olts(id) ON DELETE CASCADE,
+  pon_key TEXT NOT NULL,
+  serial_number TEXT NOT NULL,
+  model TEXT,
+  first_seen_at TIMESTAMPTZ NOT NULL,
+  last_seen_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS unconfigured_onus_olt_sn_uidx ON unconfigured_onus (olt_id, serial_number);
+
+CREATE TABLE IF NOT EXISTS unconfigured_scans (
+  olt_id INTEGER PRIMARY KEY REFERENCES olts(id) ON DELETE CASCADE,
+  scanned_at TIMESTAMPTZ,
+  error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS sync_logs (
   id SERIAL PRIMARY KEY,
   olt_id INTEGER NOT NULL REFERENCES olts(id) ON DELETE CASCADE,
@@ -72,6 +90,8 @@ CREATE TABLE IF NOT EXISTS sync_logs (
   started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   finished_at TIMESTAMPTZ
 );
+
+ALTER TABLE sync_logs ADD COLUMN IF NOT EXISTS commands TEXT;
 
 CREATE INDEX IF NOT EXISTS sync_logs_olt_started_idx ON sync_logs (olt_id, started_at);
 

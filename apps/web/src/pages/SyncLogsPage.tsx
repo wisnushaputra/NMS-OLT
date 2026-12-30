@@ -1,208 +1,162 @@
-import type { OltSummary, SyncLogRecord } from '@nms-olt/shared';
-import { useCallback, useEffect, useState } from 'react';
+import type { OltSummary, SyncLogRecord, SyncType } from '@nms-olt/shared';
+import { useEffect, useState, type ReactNode } from 'react';
 import { apiClient } from '../api/client';
+import { Empty, formatDateTime, LoadError, Loading, OltSelect, PageHeader } from '../components/ui';
 
-export function SyncLogsPage({ olts }: { olts: OltSummary[] }) {
-  const [oltIdFilter, setOltIdFilter] = useState('');
-  const [logs, setLogs] = useState<SyncLogRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+const TYPE_LABEL: Record<SyncType, string> = {
+  full: 'Baca semua data',
+  status: 'Cek status ONU',
+  wan_ip_batch: 'Baca IP remote',
+  single_onu: 'Cek Live',
+  onu_restart: 'Restart modem',
+  unconfigured_scan: 'Cari modem baru',
+  connection_test: 'Uji koneksi'
+};
+
+const RESULT: Record<string, { label: string; color: string }> = {
+  success: { label: 'Berhasil', color: 'var(--badge-online-fg)' },
+  failed: { label: 'Gagal', color: 'var(--badge-crit-fg)' },
+  running: { label: 'Berjalan', color: 'var(--badge-warn-fg)' }
+};
+
+export function SyncLogsPage({ olts, viewSwitch }: { olts: OltSummary[]; viewSwitch: ReactNode }) {
+  const [oltId, setOltId] = useState('');
+  const [syncType, setSyncType] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [search, setSearch] = useState('');
+  const [reload, setReload] = useState(0);
+  const [failedOnly, setFailedOnly] = useState(false);
+  const [logs, setLogs] = useState<SyncLogRecord[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadLogs = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await apiClient.listSyncLogs(oltIdFilter ? Number(oltIdFilter) : undefined);
-      setLogs(res.items);
-    } catch (err) {
-      setError((err as Error).message);
-    } finally {
-      setLoading(false);
-    }
-  }, [oltIdFilter]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
   useEffect(() => {
-    void loadLogs();
-  }, [loadLogs]);
+    let current = true;
+    const load = async () => {
+      try {
+        const status = failedOnly ? 'failed' : '';
+        const { items } = await apiClient.listSyncLogs({ oltId, syncType, status, search });
+        if (!current) return;
+        setLogs(items);
+        setError(null);
+      } catch (err) {
+        if (current) setError((err as Error).message);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void load();
+    }, 15_000);
+    return () => {
+      current = false;
+      window.clearInterval(timer);
+    };
+  }, [oltId, syncType, failedOnly, search, reload]);
+
+  const filtered = Boolean(oltId || syncType || failedOnly || search);
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Log Sinkronisasi</h1>
-          <p className="text-sm mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-            Riwayat polling SNMP, Telnet, dan Cek Live ONU per perangkat OLT.
-          </p>
-        </div>
+    <div className="space-y-4">
+      <PageHeader title="Daftar OLT">{viewSwitch}</PageHeader>
 
-        <div className="flex items-end gap-2.5 flex-wrap">
-          <div>
-            <label htmlFor="log-olt-filter" className="block text-xs font-semibold mb-1">
-              Filter OLT
-            </label>
-            <select
-              id="log-olt-filter"
-              value={oltIdFilter}
-              onChange={(e) => setOltIdFilter(e.target.value)}
-              className="min-h-[42px] px-3 rounded border text-sm"
-              style={{
-                backgroundColor: 'var(--bg-surface)',
-                color: 'var(--text-primary)',
-                borderColor: 'var(--border-strong)'
-              }}
-            >
-              <option value="">Semua OLT</option>
-              {olts.map((o) => (
-                <option key={o.id} value={String(o.id)}>
-                  {o.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void loadLogs()}
-            className="min-h-[42px] px-4 rounded border text-sm font-medium"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-strong)'
-            }}
-          >
-            Muat Ulang
-          </button>
-        </div>
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2.5 text-sm">
+        <input
+          type="search"
+          className="field w-full sm:w-72"
+          placeholder="Cari command atau keterangan"
+          aria-label="Cari command atau keterangan"
+          value={searchInput}
+          onChange={(e) => setSearchInput(e.target.value)}
+        />
+        <OltSelect olts={olts} value={oltId} onChange={setOltId} />
+        <select
+          className="field w-auto"
+          aria-label="Aktivitas"
+          value={syncType}
+          onChange={(e) => setSyncType(e.target.value)}
+        >
+          <option value="">Semua aktivitas</option>
+          {Object.entries(TYPE_LABEL).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <label className="inline-flex items-center gap-2 min-h-[40px] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={failedOnly}
+            onChange={(e) => setFailedOnly(e.target.checked)}
+            className="w-4 h-4"
+          />
+          Hanya yang gagal
+        </label>
+        {logs && logs.length > 0 && <span className="muted sm:ml-auto">{logs.length} catatan terakhir</span>}
       </div>
 
-      {loading && (
-        <div
-          role="status"
-          className="rounded-md border p-8 text-center text-sm"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-secondary)'
-          }}
-        >
-          Memuat riwayat sinkronisasi...
-        </div>
+      {error && <LoadError what="riwayat sync" error={error} onRetry={() => setReload((n) => n + 1)} />}
+      {!logs && !error && <Loading>Memuat riwayat sync...</Loading>}
+      {logs && logs.length === 0 && (
+        <Empty
+          title={filtered ? 'Tidak ada catatan yang cocok' : 'Belum ada riwayat sync'}
+        />
       )}
 
-      {!loading && error && (
-        <div
-          role="alert"
-          className="rounded-md border p-5 flex items-center justify-between gap-3"
-          style={{
-            backgroundColor: 'var(--badge-crit-bg)',
-            color: 'var(--badge-crit-fg)',
-            borderColor: 'var(--badge-crit-border)'
-          }}
-        >
-          <span className="text-sm font-medium">Gagal memuat log: {error}</span>
-          <button
-            type="button"
-            onClick={() => void loadLogs()}
-            className="min-h-[40px] px-4 rounded border text-sm font-semibold"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              color: 'var(--text-primary)',
-              borderColor: 'var(--border-strong)'
-            }}
-          >
-            Coba Lagi
-          </button>
-        </div>
-      )}
-
-      {!loading && !error && logs.length === 0 && (
-        <div
-          className="rounded-md border p-8 text-center text-sm"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-secondary)'
-          }}
-        >
-          Belum ada riwayat sinkronisasi tercatat.
-        </div>
-      )}
-
-      {!loading && !error && logs.length > 0 && (
-        <div
-          className="rounded-md border overflow-x-auto"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)'
-          }}
-        >
-          <table className="w-full text-left border-collapse text-sm">
+      {logs && logs.length > 0 && (
+        <div className="panel overflow-x-auto">
+          <table className="data-table">
             <thead>
-              <tr
-                className="border-b text-xs font-semibold"
-                style={{
-                  backgroundColor: 'var(--bg-subtle)',
-                  borderColor: 'var(--border-subtle)',
-                  color: 'var(--text-secondary)'
-                }}
-              >
-                <th className="py-3 px-3">Waktu</th>
-                <th className="py-3 px-3">OLT</th>
-                <th className="py-3 px-3">Jenis</th>
-                <th className="py-3 px-3">Protokol</th>
-                <th className="py-3 px-3">Status</th>
-                <th className="py-3 px-3">ONU</th>
-                <th className="py-3 px-3">Durasi</th>
-                <th className="py-3 px-3">Keterangan</th>
+              <tr>
+                <th>Waktu</th>
+                <th className="hidden md:table-cell">OLT</th>
+                <th className="hidden md:table-cell">Aktivitas</th>
+                <th>Hasil</th>
+                <th className="hidden md:table-cell text-right">ONU</th>
+                <th className="hidden md:table-cell text-right">Durasi</th>
               </tr>
             </thead>
-            <tbody className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
-              {logs.map((log) => (
-                <tr key={log.id}>
-                  <td className="py-2.5 px-3 whitespace-nowrap font-mono-telemetry text-xs">
-                    {new Date(log.startedAt).toLocaleString('id-ID')}
-                  </td>
-                  <td className="py-2.5 px-3 whitespace-nowrap font-medium">{log.oltName}</td>
-                  <td className="py-2.5 px-3 whitespace-nowrap text-xs">{log.syncType}</td>
-                  <td className="py-2.5 px-3 whitespace-nowrap font-mono-telemetry text-xs">
-                    {log.protocolUsed}
-                  </td>
-                  <td className="py-2.5 px-3 whitespace-nowrap">
-                    <span
-                      className="inline-block px-2 py-0.5 rounded border text-xs font-semibold"
-                      style={
-                        log.status === 'success'
-                          ? {
-                              backgroundColor: 'var(--badge-online-bg)',
-                              color: 'var(--badge-online-fg)',
-                              borderColor: 'var(--badge-online-border)'
-                            }
-                          : log.status === 'failed'
-                            ? {
-                                backgroundColor: 'var(--badge-crit-bg)',
-                                color: 'var(--badge-crit-fg)',
-                                borderColor: 'var(--badge-crit-border)'
-                              }
-                            : {
-                                backgroundColor: 'var(--badge-warn-bg)',
-                                color: 'var(--badge-warn-fg)',
-                                borderColor: 'var(--badge-warn-border)'
-                              }
-                      }
-                    >
-                      {log.status}
-                    </span>
-                  </td>
-                  <td className="py-2.5 px-3 whitespace-nowrap font-mono-telemetry">
-                    {log.onuCount}
-                  </td>
-                  <td className="py-2.5 px-3 whitespace-nowrap font-mono-telemetry text-xs">
-                    {log.durationMs !== null ? `${log.durationMs} ms` : '--'}
-                  </td>
-                  <td className="py-2.5 px-3 text-xs" style={{ color: 'var(--text-secondary)' }}>
-                    {log.message || '--'}
-                  </td>
-                </tr>
-              ))}
+            <tbody>
+              {logs.map((log) => {
+                const result = RESULT[log.status] ?? { label: log.status, color: 'inherit' };
+                return (
+                  <tr key={log.id}>
+                    <td className="md:whitespace-nowrap tabular-nums muted">{formatDateTime(log.startedAt)}</td>
+                    <td className="hidden md:table-cell font-medium">{log.oltName}</td>
+                    <td className="hidden md:table-cell">{TYPE_LABEL[log.syncType] ?? log.syncType}</td>
+                    <td>
+                      <div className="md:hidden">
+                        <span className="font-medium">{log.oltName}</span>, {TYPE_LABEL[log.syncType] ?? log.syncType}
+                      </div>
+                      <span className="font-medium" style={{ color: result.color }}>
+                        {result.label}
+                      </span>
+                      {log.message && (
+                        <div className="text-[13px] break-words max-w-[520px]">{log.message}</div>
+                      )}
+                      {log.commands.length > 0 && (
+                        <details className="mt-1 max-w-[520px]" open={log.syncType === 'onu_restart'}>
+                          <summary className="cursor-pointer text-[13px] muted">
+                            {log.commands.length} command ke OLT
+                          </summary>
+                          <pre className="mt-1 max-h-72 overflow-auto text-xs font-mono-telemetry whitespace-pre-wrap break-all">
+                            {log.commands.join('\n')}
+                          </pre>
+                        </details>
+                      )}
+                    </td>
+                    <td className="hidden md:table-cell text-right tabular-nums">
+                      {log.onuCount.toLocaleString('id-ID')}
+                    </td>
+                    <td className="hidden md:table-cell text-right tabular-nums whitespace-nowrap">
+                      {log.durationMs !== null ? `${(log.durationMs / 1000).toLocaleString('id-ID', { maximumFractionDigits: 1 })} dtk` : '-'}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

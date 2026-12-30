@@ -77,6 +77,30 @@ export const onus = pgTable(
   ]
 );
 
+export const unconfiguredOnus = pgTable(
+  'unconfigured_onus',
+  {
+    id: serial('id').primaryKey(),
+    oltId: integer('olt_id')
+      .notNull()
+      .references(() => olts.id, { onDelete: 'cascade' }),
+    ponKey: text('pon_key').notNull(),
+    serialNumber: text('serial_number').notNull(),
+    model: text('model'),
+    firstSeenAt: timestamp('first_seen_at', { withTimezone: true }).notNull(),
+    lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).notNull()
+  },
+  (table) => [uniqueIndex('unconfigured_onus_olt_sn_uidx').on(table.oltId, table.serialNumber)]
+);
+
+export const unconfiguredScans = pgTable('unconfigured_scans', {
+  oltId: integer('olt_id')
+    .primaryKey()
+    .references(() => olts.id, { onDelete: 'cascade' }),
+  scannedAt: timestamp('scanned_at', { withTimezone: true }),
+  error: text('error')
+});
+
 export const syncLogs = pgTable(
   'sync_logs',
   {
@@ -90,6 +114,8 @@ export const syncLogs = pgTable(
     onuCount: integer('onu_count').notNull().default(0),
     durationMs: integer('duration_ms'),
     message: text('message'),
+    /** One command per line. */
+    commands: text('commands'),
     startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
     finishedAt: timestamp('finished_at', { withTimezone: true })
   },

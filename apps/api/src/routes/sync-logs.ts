@@ -1,5 +1,5 @@
 import { syncLogQuerySchema, type OltBrand, type SyncJobStatus, type SyncLogRecord, type SyncType } from '@nms-olt/shared';
-import { desc, eq, sql } from 'drizzle-orm';
+import { and, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
 import type { AppDb } from '../db/client.js';
 import { olts, onus, syncLogs } from '../db/schema.js';
@@ -36,6 +36,7 @@ export function registerSyncLogRoutes(
     }
 
     const q = parsed.data;
+    const pattern = q.search ? `%${q.search.replace(/[\\%_]/g, '\\$&')}%` : null;
     const rows = await db
       .select({
         log: syncLogs,
@@ -44,7 +45,14 @@ export function registerSyncLogRoutes(
       })
       .from(syncLogs)
       .innerJoin(olts, eq(syncLogs.oltId, olts.id))
-      .where(q.oltId ? eq(syncLogs.oltId, q.oltId) : undefined)
+      .where(
+        and(
+          q.oltId ? eq(syncLogs.oltId, q.oltId) : undefined,
+          q.syncType ? eq(syncLogs.syncType, q.syncType) : undefined,
+          q.status ? eq(syncLogs.status, q.status) : undefined,
+          pattern ? or(ilike(syncLogs.message, pattern), ilike(syncLogs.commands, pattern)) : undefined
+        )
+      )
       .orderBy(desc(syncLogs.startedAt), desc(syncLogs.id))
       .limit(q.limit);
 
@@ -59,6 +67,7 @@ export function registerSyncLogRoutes(
       onuCount: log.onuCount,
       durationMs: log.durationMs ?? null,
       message: log.message ?? null,
+      commands: log.commands ? log.commands.split('\n') : [],
       startedAt: log.startedAt.toISOString(),
       finishedAt: log.finishedAt ? log.finishedAt.toISOString() : null
     }));

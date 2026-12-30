@@ -2,6 +2,7 @@ import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MockOltDriver,
+  TelnetAuthError,
   TelnetClient,
   createOltDriver,
   parseHuaweiOntInfoOutput
@@ -114,6 +115,63 @@ describe('TelnetClient', () => {
       client.close();
     }
   });
+
+  it.each([
+    'Username or password invalid.',
+    'The user has been locked and you cannot log on it.'
+  ])('reports a Huawei login rejection as TelnetAuthError without waiting: %s', async (reply) => {
+    const server = net.createServer((socket) => {
+      socket.write('>>User name:');
+      let lines = 0;
+      socket.on('data', () => {
+        lines += 1;
+        socket.write(lines === 1 ? '>>User password:' : `\r\n  ${reply}\r\n>>User name:`);
+      });
+      socket.on('error', () => undefined);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const client = new TelnetClient({
+      host: '127.0.0.1',
+      port: (server.address() as net.AddressInfo).port
+    });
+    try {
+      await client.connect();
+      await expect(client.login('huauser', 'wrong')).rejects.toBeInstanceOf(TelnetAuthError);
+    } finally {
+      client.close();
+    }
+  }, 3000);
+
+  it('explains a per-account session limit right away and does not treat it as bad credentials', async () => {
+    const server = net.createServer((socket) => {
+      socket.write('>>User name:');
+      let lines = 0;
+      socket.on('data', () => {
+        lines += 1;
+        socket.write(
+          lines === 1
+            ? '>>User password:'
+            : '\r\n  Reenter times have reached the upper limit.\r\n>>User name:'
+        );
+      });
+      socket.on('error', () => undefined);
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const client = new TelnetClient({
+      host: '127.0.0.1',
+      port: (server.address() as net.AddressInfo).port
+    });
+    try {
+      await client.connect();
+      const err = await client.login('huauser', 'huapass').catch((e: unknown) => e);
+      expect(err).not.toBeInstanceOf(TelnetAuthError);
+      expect((err as Error).message).toMatch(/sesi lain/);
+    } finally {
+      client.close();
+    }
+  }, 3000);
 
   it('handles Huawei { <cr>||<K> }: confirmation prompt and parses ONT IP', async () => {
     const server = net.createServer((socket) => {

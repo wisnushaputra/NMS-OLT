@@ -1,22 +1,28 @@
 import { normalizeHuaweiStatus, parseOnuKey, type ConnectionTestResult } from '@nms-olt/shared';
 import {
   HUAWEI_GPON_OIDS,
+  DEFAULT_HUAWEI_ONT_INFO_TEMPLATE,
   buildHuaweiOntInfoCommand,
   decodeHuaweiIfIndexToPon,
   mapHuaweiLastDownCause,
+  parseHuaweiAutofindOutput,
   parseHuaweiOntInfoOutput,
   parseHuaweiOntSummaryOutput,
   parseHuaweiOpticalOutput,
   parseHuaweiSerialField,
   parseHuaweiWanInfoOutput,
+  pickHuaweiWanIp,
   scaleHuaweiOpticalSnmpValue
 } from '../parsers/huawei-parser.js';
-import { SnmpClient } from '../snmp/snmp-client.js';
+import { SnmpClient, readOpticalByIndex, walkOnuStatus } from '../snmp/snmp-client.js';
+import { fetchStatusViaSnmp } from '../snmp/status-sync.js';
+import { assertRestartAccepted, assertRestartTarget } from '../telnet/restart-guard.js';
 import { TelnetClient } from '../telnet/telnet-client.js';
 import type {
   DriverOnuRecord,
   DriverSingleOnuResult,
   DriverSyncResult,
+  DriverUnconfiguredOnu,
   DriverWanIpResult,
   OltDriver,
   OltDriverConfig
@@ -103,6 +109,42 @@ export class HuaweiDriver implements OltDriver {
     return this.fetchInventoryViaSnmp();
   }
 
+  async fetchStatus(needsOptical: (onuKey: string) => boolean): Promise<DriverSyncResult> {
+    if (!this.config.snmpCommunity) {
+      throw new Error('SNMP community wajib diisi untuk mode SNMP/Hybrid');
+    }
+    const snmp = new SnmpClient({
+      host: this.config.host,
+      port: this.config.snmpPort,
+      community: this.config.snmpCommunity,
+      timeoutMs: 10000
+    });
+    try {
+      return await fetchStatusViaSnmp(
+        snmp,
+        {
+          statusOid: HUAWEI_GPON_OIDS.ontRunStatus,
+          causeOid: HUAWEI_GPON_OIDS.ontLastDownCause,
+          rxPowerOid: HUAWEI_GPON_OIDS.ontRxPower,
+          decodePon: decodeHuaweiIfIndexToPon,
+          scaleRxPower: scaleHuaweiOpticalSnmpValue,
+          parseStatus: (rawValue, rawCause) => {
+            const raw = toUtf8(rawValue);
+            const lastDownCause = mapHuaweiLastDownCause(toUtf8(rawCause ?? ''));
+            return {
+              rawStatus: raw === '1' ? 'online' : 'offline',
+              lastDownCause,
+              status: normalizeHuaweiStatus(raw, lastDownCause)
+            };
+          }
+        },
+        needsOptical
+      );
+    } finally {
+      snmp.close();
+    }
+  }
+
   private async fetchInventoryViaSnmp(): Promise<DriverSyncResult> {
     if (!this.config.snmpCommunity) {
       throw new Error('SNMP community wajib diisi untuk mode SNMP/Hybrid');
@@ -112,7 +154,7 @@ export class HuaweiDriver implements OltDriver {
       host: this.config.host,
       port: this.config.snmpPort,
       community: this.config.snmpCommunity,
-      timeoutMs: 8000
+      timeoutMs: 10000
     });
 
     const warnings: string[] = [];
@@ -152,12 +194,19 @@ export class HuaweiDriver implements OltDriver {
     };
 
     try {
-      const [sns, descs, statuses, causes] = await Promise.all([
-        snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontSerial),
-        snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontDescription).catch(() => []),
-        snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontRunStatus).catch(() => []),
-        snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontLastDownCause).catch(() => [])
-      ]);
+      // One walk at a time: OLT SNMP agents drop requests when several walks run in parallel.
+      const sns = await snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontSerial);
+      let descsFailed = false;
+      const descs = await snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontDescription).catch((err) => {
+        descsFailed = true;
+        warnings.push(`SNMP description walk skipped: ${(err as Error).message}`);
+        return [];
+      });
+      const statuses = await walkOnuStatus(snmp, HUAWEI_GPON_OIDS.ontRunStatus, sns.length);
+      const causes = await snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontLastDownCause).catch((err) => {
+        warnings.push(`SNMP last-down-cause walk skipped: ${(err as Error).message}`);
+        return [];
+      });
 
       for (const vb of sns) {
         const idx = extractIndex(vb.oid, HUAWEI_GPON_OIDS.ontSerial);
@@ -169,6 +218,8 @@ export class HuaweiDriver implements OltDriver {
         const parsedSn = parseHuaweiSerialField(hex);
         rec.serialNumber = parsedSn.serialNumber;
         rec.rawSnHex = parsedSn.rawSnHex;
+        // A blank name keeps the stored one instead of overwriting it with a placeholder.
+        if (descsFailed) rec.name = '';
       }
 
       for (const vb of descs) {
@@ -198,15 +249,24 @@ export class HuaweiDriver implements OltDriver {
         rec.status = normalizeHuaweiStatus(raw, rec.lastDownCause);
       }
 
-      const rxList = await snmp.subtreeWalk(HUAWEI_GPON_OIDS.ontRxPower).catch((err) => {
-        warnings.push(`SNMP optical Rx walk skipped: ${(err as Error).message}`);
-        return [];
-      });
-      for (const vb of rxList) {
-        const idx = extractIndex(vb.oid, HUAWEI_GPON_OIDS.ontRxPower);
+      // Down ONTs have no optical level, so only ONLINE ones are queried.
+      const onlineByIndex = new Map<string, DriverOnuRecord>();
+      for (const vb of statuses) {
+        const idx = extractIndex(vb.oid, HUAWEI_GPON_OIDS.ontRunStatus);
         if (!idx) continue;
         const rec = getOrCreate(idx.ifIndex, idx.onuNum);
-        rec.rxPowerDbm = scaleHuaweiOpticalSnmpValue(Number(vb.value));
+        if (rec.status === 'ONLINE') onlineByIndex.set(`${idx.ifIndex}.${idx.onuNum}`, rec);
+      }
+      const optical = await readOpticalByIndex(snmp, HUAWEI_GPON_OIDS.ontRxPower, [
+        ...onlineByIndex.keys()
+      ]);
+      for (const [index, value] of optical.values) {
+        onlineByIndex.get(index)!.rxPowerDbm = scaleHuaweiOpticalSnmpValue(Number(value));
+      }
+      if (optical.error) {
+        warnings.push(
+          `SNMP optical Rx walk skipped: ${optical.error.message} (terbaca ${optical.values.size}/${onlineByIndex.size} ONU online)`
+        );
       }
 
       return {
@@ -283,6 +343,61 @@ export class HuaweiDriver implements OltDriver {
     }
   }
 
+  async fetchUnconfiguredOnus(): Promise<DriverUnconfiguredOnu[]> {
+    if (!this.config.telnetUsername || !this.config.telnetPassword) {
+      throw new Error('Kredensial Telnet diperlukan untuk mendeteksi modem belum terkonfigurasi');
+    }
+    const telnet = new TelnetClient({ host: this.config.host, port: this.config.telnetPort });
+    try {
+      await telnet.connect();
+      await telnet.login(
+        this.config.telnetUsername,
+        this.config.telnetPassword,
+        this.config.telnetEnablePassword
+      );
+      await telnet.exec('scroll 512').catch(() => undefined);
+      await telnet.exec('config', 5000).catch(() => undefined);
+      return parseHuaweiAutofindOutput(await telnet.exec('display ont autofind all', 20000));
+    } finally {
+      telnet.close();
+    }
+  }
+
+  async restartOnu(onuKey: string, expectedSerial: string): Promise<void> {
+    if (!this.config.telnetUsername || !this.config.telnetPassword) {
+      throw new Error('Kredensial Telnet diperlukan untuk restart ONU');
+    }
+    const { frame, slot, port, onuNumber, onuKey: key } = parseOnuKey(onuKey);
+    const telnet = new TelnetClient({ host: this.config.host, port: this.config.telnetPort });
+    try {
+      await telnet.connect();
+      await telnet.login(
+        this.config.telnetUsername,
+        this.config.telnetPassword,
+        this.config.telnetEnablePassword
+      );
+      await telnet.exec('scroll 512');
+      await telnet.exec('config', 5000);
+
+      const live = parseHuaweiOntInfoOutput(
+        await telnet.exec(`display ont info ${frame} ${slot} ${port} ${onuNumber}`, 12000)
+      );
+      assertRestartTarget(key, expectedSerial, {
+        serialNumber: live.serialNumber,
+        online: live.status === 'ONLINE',
+        readable: live.onuKey === key
+      });
+
+      await telnet.exec(`interface gpon ${frame}/${slot}`, 5000);
+      if (!telnet.lastPrompt.endsWith(`(config-if-gpon-${frame}/${slot})#`)) {
+        throw new Error('Restart dibatalkan: OLT tidak masuk ke mode GPON, jadi perintah tidak dikirim');
+      }
+      assertRestartAccepted(await telnet.execConfirmed(`ont reset ${port} ${onuNumber}`, 20000));
+    } finally {
+      telnet.close();
+    }
+  }
+
   async fetchSingleOnu(onuKey: string): Promise<DriverSingleOnuResult> {
     if (!this.config.telnetUsername || !this.config.telnetPassword) {
       throw new Error('Kredensial Telnet diperlukan untuk Cek Live ONU');
@@ -307,26 +422,29 @@ export class HuaweiDriver implements OltDriver {
       // Query optical power & WAN info (including PPPoE username/password) from GPON interface mode if permitted
       let optical = { rxPowerDbm: null as number | null, txPowerDbm: null as number | null, oltRxPowerDbm: null as number | null };
       let wanList: ReturnType<typeof parseHuaweiWanInfoOutput> = [];
-      try {
-        await telnet.exec(`interface gpon ${parsedKey.frame}/${parsedKey.slot}`, 5000);
-        const optOut = await telnet.exec(
-          `display ont optical-info ${parsedKey.port} ${parsedKey.onuNumber}`,
-          8000
-        );
-        optical = parseHuaweiOpticalOutput(optOut);
-        const wanInfoOut = await telnet
-          .exec(`display ont wan-info ${parsedKey.port} ${parsedKey.onuNumber}`, 8000)
-          .catch(() => '');
-        wanList = parseHuaweiWanInfoOutput(wanInfoOut);
-        await telnet.exec('quit', 3000).catch(() => undefined);
-      } catch {
-        // User account may not have config-mode privilege; preserve existing optical metrics
+      // A down ONT cannot answer these; asking only keeps the OLT waiting on it.
+      const isDown = parsedInfo.parsedValid && parsedInfo.status !== 'ONLINE';
+      if (!isDown) {
+        try {
+          await telnet.exec(`interface gpon ${parsedKey.frame}/${parsedKey.slot}`, 5000);
+          const optOut = await telnet.exec(
+            `display ont optical-info ${parsedKey.port} ${parsedKey.onuNumber}`,
+            8000
+          );
+          optical = parseHuaweiOpticalOutput(optOut);
+          const wanInfoOut = await telnet
+            .exec(`display ont wan-info ${parsedKey.port} ${parsedKey.onuNumber}`, 8000)
+            .catch(() => '');
+          wanList = parseHuaweiWanInfoOutput(wanInfoOut);
+          await telnet.exec('quit', 3000).catch(() => undefined);
+        } catch {
+          // User account may not have config-mode privilege; preserve existing optical metrics
+        }
       }
 
       const primaryWanIp =
         parsedInfo.remoteIp ??
-        wanList.find((w) => w.currentIp)?.currentIp ??
-        null;
+        pickHuaweiWanIp(wanList);
 
       const resolvedWans =
         wanList.length > 0
@@ -395,7 +513,13 @@ export class HuaweiDriver implements OltDriver {
       await telnet.exec('scroll 512').catch(() => undefined);
       await telnet.exec('config', 5000).catch(() => undefined);
 
-      for (const onuKey of onuKeys) {
+      const template = this.config.wanIpCommandTemplate?.trim();
+      if (!template || template === DEFAULT_HUAWEI_ONT_INFO_TEMPLATE) {
+        await this.readWanInfo(telnet, onuKeys, results);
+      }
+
+      // ONTs without `wan-info` support (or a custom command template) use the ONT IP instead.
+      for (const onuKey of onuKeys.filter((key) => !results.has(key))) {
         const cmd = buildHuaweiOntInfoCommand(this.config.wanIpCommandTemplate, onuKey);
         const raw = await telnet.exec(cmd, 12000).catch(() => '');
         const parsed = parseHuaweiOntInfoOutput(raw);
@@ -425,6 +549,36 @@ export class HuaweiDriver implements OltDriver {
       return results;
     } finally {
       telnet.close();
+    }
+  }
+
+  /** `wan-info` is far cheaper than `display ont info` (~1 KB vs ~11 KB) and lists every WAN. */
+  private async readWanInfo(
+    telnet: TelnetClient,
+    onuKeys: string[],
+    results: Map<string, DriverWanIpResult>
+  ): Promise<void> {
+    const bySlot = new Map<string, Array<ReturnType<typeof parseOnuKey>>>();
+    for (const onuKey of onuKeys) {
+      const parsed = parseOnuKey(onuKey);
+      const slot = `${parsed.frame}/${parsed.slot}`;
+      bySlot.set(slot, [...(bySlot.get(slot) ?? []), parsed]);
+    }
+
+    for (const [slot, items] of bySlot) {
+      const entered = await telnet.exec(`interface gpon ${slot}`, 5000).catch(() => 'Failure');
+      // No privilege for interface mode: leave these ONTs to the fallback command.
+      if (/failure|error|unknown command/i.test(entered)) continue;
+      for (const item of items) {
+        const raw = await telnet
+          .exec(`display ont wan-info ${item.port} ${item.onuNumber}`, 8000)
+          .catch(() => '');
+        const wanInterfaces = parseHuaweiWanInfoOutput(raw);
+        if (wanInterfaces.length > 0) {
+          results.set(item.onuKey, { remoteIp: pickHuaweiWanIp(wanInterfaces), wanInterfaces });
+        }
+      }
+      await telnet.exec('quit', 3000).catch(() => undefined);
     }
   }
 }

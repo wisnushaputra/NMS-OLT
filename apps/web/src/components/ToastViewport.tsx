@@ -84,7 +84,7 @@ export function ToastViewport({
   return (
     <div
       aria-label="Notifikasi aktivitas"
-      className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-sm pointer-events-none"
+      className="fixed bottom-20 lg:bottom-4 right-4 z-[60] flex flex-col gap-2 w-[calc(100vw-2rem)] max-w-sm pointer-events-none"
     >
       {toasts.map((toast) => {
         const tone = TONE_META[toast.tone];

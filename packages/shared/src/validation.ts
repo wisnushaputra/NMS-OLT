@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SYNC_TYPES } from './types.js';
 
 export const ONU_KEY_REGEX = /^(\d{1,2})\/(\d{1,2})\/(\d{1,2}):(\d{1,3})$/;
 
@@ -89,7 +90,20 @@ export const onuQuerySchema = z.object({
 
 export const syncLogQuerySchema = z.object({
   oltId: z.coerce.number().int().positive().optional(),
+  syncType: z.enum(SYNC_TYPES).optional(),
+  status: z.enum(['failed']).optional(),
+  /** Text to find in the description or in the commands. */
+  search: z.string().trim().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50)
+});
+
+/** The key the operator confirmed, so a stale page can never restart a different modem. */
+export const onuRestartSchema = z.object({
+  onuKey: z.string().min(1)
+});
+
+export const unconfiguredScanSchema = z.object({
+  oltId: z.number().int().positive().optional()
 });
 
 export const ponStatusQuerySchema = z.object({

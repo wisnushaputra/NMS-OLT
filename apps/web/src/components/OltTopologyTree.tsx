@@ -9,7 +9,6 @@ interface OltTopologyTreeProps {
   olt: OltPonHealthRecord;
   selectedPonKey: string | null;
   onSelectPon: (oltId: number, pon: PonPortStatusRecord) => void;
-  zoom: number;
 }
 
 const PON_STYLE: Record<
@@ -119,8 +118,7 @@ function groupBySlot(pons: PonPortStatusRecord[]): SlotGroup[] {
 export function OltTopologyTree({
   olt,
   selectedPonKey,
-  onSelectPon,
-  zoom
+  onSelectPon
 }: OltTopologyTreeProps) {
   const slots = groupBySlot(olt.pons);
 
@@ -195,11 +193,11 @@ export function OltTopologyTree({
       }}
     >
       <svg
-        width={Math.round(svgW * zoom)}
-        height={Math.round(svgH * zoom)}
         viewBox={`0 0 ${svgW} ${svgH}`}
         className="mx-auto block select-none"
-        role="img"
+        // Shrinks to fit the page, but never below a readable size; then it scrolls.
+        style={{ width: `clamp(${Math.round(svgW * 0.75)}px, 100%, ${svgW}px)`, height: 'auto' }}
+        role="group"
         aria-label={`Pohon topologi ${olt.oltName} dengan ${olt.pons.length} port PON`}
       >
         {/* Root OLT -> Slot Bus Connectors */}
@@ -321,7 +319,7 @@ export function OltTopologyTree({
             fontWeight="600"
             fill={oltTone.fg}
           >
-            {olt.onlineCount}/{olt.totalOnus} Online | {olt.pons.length} PON ({oltTone.label})
+            {olt.onlineCount}/{olt.totalOnus} online, {olt.pons.length} PON
           </text>
         </g>
 
@@ -523,7 +521,7 @@ export function OltTopologyTree({
                       fill="var(--text-primary)"
                       fontFamily="IBM Plex Mono, ui-monospace, monospace"
                     >
-                      {pon.onlineCount}/{pon.totalOnus} Online
+                      {pon.onlineCount}/{pon.totalOnus} online
                     </text>
                     <text
                       x="11"
@@ -533,12 +531,14 @@ export function OltTopologyTree({
                       fill={pStyle.fg}
                     >
                       {pon.health === 'PON_DOWN'
-                        ? 'MATI (0 Online)'
-                        : pon.health === 'DEGRADED'
-                          ? `${pon.losCount + pon.dyingGaspCount} Down`
-                          : pon.avgRxPowerDbm !== null
-                            ? `Avg ${pon.avgRxPowerDbm.toFixed(1)} dBm`
-                            : 'Normal'}
+                        ? 'Mati'
+                        : pon.losCount + pon.dyingGaspCount > 0
+                          ? `${pon.losCount + pon.dyingGaspCount} LOS/DyingGasp`
+                          : pon.criticalOpticalCount > 0
+                            ? `${pon.criticalOpticalCount} redaman kritis`
+                            : pon.health === 'DEGRADED'
+                              ? 'Gangguan'
+                              : 'Normal'}
                     </text>
                   </g>
                 );

@@ -1,28 +1,29 @@
-import type {
-  ConnectionTestResult,
-  CreateOltInput,
-  OltSummary,
-  UpdateOltInput
-} from '@nms-olt/shared';
-import { useState } from 'react';
+import type { ConnectionTestResult, CreateOltInput, OltSummary, UpdateOltInput } from '@nms-olt/shared';
+import { useState, type ReactNode } from 'react';
 import { apiClient } from '../api/client';
 import { OltFormModal } from '../components/OltFormModal';
 import type { ToastInput } from '../components/ToastViewport';
+import { Empty, LoadError, Loading, OnlineBar, PageHeader, timeAgo } from '../components/ui';
+import { useSyncOlt } from '../utils/useSyncOlt';
 
 interface OltManagementPageProps {
   olts: OltSummary[];
   loading: boolean;
   error: string | null;
+  viewSwitch: ReactNode;
   onRefreshOlts: () => Promise<void>;
   onSeedSimulator: () => Promise<void>;
   seedingSimulator: boolean;
   onNotify: (toast: ToastInput) => void;
 }
 
+const BRAND_LABEL = { zte: 'ZTE', huawei: 'Huawei' };
+
 export function OltManagementPage({
   olts,
   loading,
   error,
+  viewSwitch,
   onRefreshOlts,
   onSeedSimulator,
   seedingSimulator,
@@ -31,12 +32,8 @@ export function OltManagementPage({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingOlt, setEditingOlt] = useState<OltSummary | null>(null);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
-  const [feedback, setFeedback] = useState<{
-    oltName: string;
-    ok: boolean;
-    lines: string[];
-  } | null>(null);
+  const [feedback, setFeedback] = useState<{ oltName: string; ok: boolean; lines: string[] } | null>(null);
+  const { syncingId, sync } = useSyncOlt(onNotify, onRefreshOlts);
 
   const handleSave = async (
     payload: CreateOltInput | UpdateOltInput,
@@ -70,7 +67,7 @@ export function OltManagementPage({
       });
       onNotify({
         tone: res.ok ? 'success' : 'error',
-        title: res.ok ? `Test koneksi ${olt.name} berhasil` : `Test koneksi ${olt.name} gagal`,
+        title: res.ok ? `Uji koneksi ${olt.name} berhasil` : `Uji koneksi ${olt.name} gagal`,
         detail: `${res.details[0] ?? (res.ok ? 'Terhubung' : 'Gagal')} (${res.durationMs} ms)`
       });
     } catch (err) {
@@ -82,55 +79,7 @@ export function OltManagementPage({
       });
       onNotify({
         tone: 'error',
-        title: `Test koneksi ${olt.name} gagal`,
-        detail: msg
-      });
-    } finally {
-      setActionBusyId(null);
-    }
-  };
-
-  const handleSync = async (olt: OltSummary) => {
-    setActionBusyId(olt.id);
-    setFeedback(null);
-    try {
-      const res = await apiClient.syncOltNow(olt.id);
-      setFeedback({
-        oltName: olt.name,
-        ok: res.ok,
-        lines: [`${res.message} (${res.protocolUsed}, ${res.durationMs} ms)`]
-      });
-      await onRefreshOlts();
-
-      if (res.ok && res.protocolUsed === 'skipped') {
-        onNotify({
-          tone: 'warning',
-          title: `Sync ${olt.name} sedang berjalan`,
-          detail: res.message
-        });
-      } else if (res.ok) {
-        onNotify({
-          tone: 'success',
-          title: `Sync OLT ${olt.name} selesai`,
-          detail: `${res.onuCount.toLocaleString('id-ID')} ONU tersinkronisasi (${(res.durationMs / 1000).toFixed(1)} dtk)`
-        });
-      } else {
-        onNotify({
-          tone: 'error',
-          title: `Sync OLT ${olt.name} gagal`,
-          detail: res.message
-        });
-      }
-    } catch (err) {
-      const msg = (err as Error).message;
-      setFeedback({
-        oltName: olt.name,
-        ok: false,
-        lines: [msg]
-      });
-      onNotify({
-        tone: 'error',
-        title: `Sync OLT ${olt.name} gagal`,
+        title: `Uji koneksi ${olt.name} gagal`,
         detail: msg
       });
     } finally {
@@ -143,7 +92,7 @@ export function OltManagementPage({
     setFeedback(null);
     try {
       await apiClient.deleteOlt(olt.id);
-      setConfirmDeleteId(null);
+      setModalOpen(false);
       await onRefreshOlts();
       onNotify({
         tone: 'success',
@@ -167,68 +116,28 @@ export function OltManagementPage({
     }
   };
 
+  const openForm = (olt: OltSummary | null) => {
+    setEditingOlt(olt);
+    setModalOpen(true);
+  };
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Daftar OLT</h1>
-          <p className="text-sm mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-            Kelola OLT ZTE dan Huawei beserta akses Telnet pribadi dan SNMPv2c Read-Only.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap gap-2.5">
-          <button
-            type="button"
-            disabled={seedingSimulator}
-            onClick={() => void onSeedSimulator()}
-            className="min-h-[44px] px-4 py-2 rounded-md border text-sm font-medium disabled:opacity-60"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              borderColor: 'var(--border-strong)'
-            }}
-          >
-            {seedingSimulator ? 'Memuat Simulator...' : 'Muat 3 OLT Simulator'}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setEditingOlt(null);
-              setModalOpen(true);
-            }}
-            className="min-h-[44px] px-4 py-2 rounded-md text-sm font-semibold"
-            style={{
-              backgroundColor: 'var(--accent)',
-              color: 'var(--accent-text-on)'
-            }}
-          >
-            Tambah OLT
-          </button>
-        </div>
-      </div>
+    <div className="space-y-4">
+      <PageHeader title="Daftar OLT">
+        {viewSwitch}
+        <button type="button" className="btn btn-primary" onClick={() => openForm(null)}>
+          Tambah OLT
+        </button>
+      </PageHeader>
 
       {feedback && (
         <div
           role="status"
-          className="rounded-md border p-4 text-sm flex items-start justify-between gap-3"
-          style={
-            feedback.ok
-              ? {
-                  backgroundColor: 'var(--badge-online-bg)',
-                  color: 'var(--badge-online-fg)',
-                  borderColor: 'var(--badge-online-border)'
-                }
-              : {
-                  backgroundColor: 'var(--badge-crit-bg)',
-                  color: 'var(--badge-crit-fg)',
-                  borderColor: 'var(--badge-crit-border)'
-                }
-          }
+          className={`notice ${feedback.ok ? 'notice-ok' : 'notice-crit'} flex items-start justify-between gap-3`}
         >
           <div>
-            <div className="font-bold">{feedback.oltName}</div>
-            <ul className="list-disc pl-5 mt-1 space-y-0.5">
+            <div className="font-semibold">{feedback.oltName}</div>
+            <ul className="mt-1 space-y-0.5">
               {feedback.lines.map((line, i) => (
                 <li key={i}>{line}</li>
               ))}
@@ -236,257 +145,81 @@ export function OltManagementPage({
           </div>
           <button
             type="button"
+            className="btn btn-sm"
+            style={{ color: 'inherit', borderColor: 'currentColor' }}
             onClick={() => setFeedback(null)}
-            className="min-h-[36px] px-2.5 rounded border text-xs font-medium"
-            style={{ borderColor: 'currentColor' }}
           >
             Tutup
           </button>
         </div>
       )}
 
-      {loading && (
-        <div
-          role="status"
-          className="rounded-md border p-8 text-center text-sm"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)',
-            color: 'var(--text-secondary)'
-          }}
-        >
-          Memuat daftar OLT...
-        </div>
-      )}
-
-      {!loading && error && (
-        <div
-          role="alert"
-          className="rounded-md border p-5 flex items-center justify-between gap-3"
-          style={{
-            backgroundColor: 'var(--badge-crit-bg)',
-            color: 'var(--badge-crit-fg)',
-            borderColor: 'var(--badge-crit-border)'
-          }}
-        >
-          <span className="text-sm font-medium">Gagal memuat daftar OLT: {error}</span>
-          <button
-            type="button"
-            onClick={() => void onRefreshOlts()}
-            className="min-h-[40px] px-4 rounded border text-sm font-semibold"
-            style={{
-              backgroundColor: 'var(--bg-surface)',
-              color: 'var(--text-primary)',
-              borderColor: 'var(--border-strong)'
-            }}
-          >
-            Coba Lagi
-          </button>
-        </div>
-      )}
+      {error && <LoadError what="daftar OLT" error={error} onRetry={() => void onRefreshOlts()} />}
+      {loading && olts.length === 0 && !error && <Loading>Memuat daftar OLT...</Loading>}
 
       {!loading && !error && olts.length === 0 && (
-        <div
-          className="rounded-md border p-8 text-center space-y-3"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)'
-          }}
-        >
-          <h2 className="text-base font-bold">Belum ada OLT terdaftar</h2>
-          <p className="text-sm max-w-lg mx-auto" style={{ color: 'var(--text-secondary)' }}>
-            Tambahkan hingga 18 unit OLT ZTE & Huawei Anda dengan IP lokal dan kredensial Telnet/SNMP RO, atau gunakan mode Simulator untuk uji coba.
-          </p>
-        </div>
+        <Empty title="Belum ada OLT">
+          <p>Tekan Tambah OLT untuk memasukkan IP dan akun OLT Anda, atau coba dulu dengan data simulator.</p>
+          <button type="button" className="btn" disabled={seedingSimulator} onClick={() => void onSeedSimulator()}>
+            {seedingSimulator ? 'Memuat simulator...' : 'Coba simulator'}
+          </button>
+        </Empty>
       )}
 
-      {!loading && !error && olts.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {olts.length > 0 && (
+        <ul className="panel divide-y">
           {olts.map((olt) => {
-            const isBusy = actionBusyId === olt.id;
+            const busy = actionBusyId === olt.id || syncingId === olt.id;
             return (
-              <article
-                key={olt.id}
-                className="rounded-md border p-4 space-y-3 flex flex-col justify-between"
-                style={{
-                  backgroundColor: 'var(--bg-surface)',
-                  borderColor: 'var(--border-subtle)'
-                }}
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span
-                          className="text-xs font-semibold px-2 py-0.5 rounded border uppercase"
-                          style={{
-                            backgroundColor: 'var(--bg-subtle)',
-                            borderColor: 'var(--border-subtle)',
-                            color: 'var(--text-secondary)'
-                          }}
-                        >
-                          {olt.brand} / {olt.modelProfile}
-                        </span>
-                        {olt.syncMode === 'mock' && (
-                          <span
-                            className="text-xs font-semibold px-2 py-0.5 rounded border"
-                            style={{
-                              backgroundColor: 'var(--badge-warn-bg)',
-                              color: 'var(--badge-warn-fg)',
-                              borderColor: 'var(--badge-warn-border)'
-                            }}
-                          >
-                            SIMULATOR
-                          </span>
-                        )}
-                      </div>
-                      <h2 className="text-base font-bold mt-1.5">{olt.name}</h2>
-                      <p className="text-xs font-mono-telemetry" style={{ color: 'var(--text-secondary)' }}>
-                        Host: {olt.host} | Mode: {olt.syncMode}
-                      </p>
-                    </div>
-
-                    <div className="text-right font-mono-telemetry">
-                      <div className="text-lg font-bold">{olt.onuCount.toLocaleString('id-ID')}</div>
-                      <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-                        ONU
-                      </div>
-                    </div>
-                  </div>
-
-                  <div
-                    className="grid grid-cols-4 gap-2 rounded border p-2.5 text-center text-xs"
-                    style={{
-                      backgroundColor: 'var(--bg-page)',
-                      borderColor: 'var(--border-subtle)'
-                    }}
+              <li key={olt.id} className="px-4 py-3.5 flex flex-wrap items-center gap-x-6 gap-y-3">
+                <div className="min-w-0 flex-[1_1_190px]">
+                  <h2 className="font-semibold truncate">{olt.name}</h2>
+                  <p className="text-[13px] muted">
+                    {BRAND_LABEL[olt.brand]} <span className="font-mono-telemetry">{olt.host}</span>
+                    {olt.syncMode === 'mock' && ' (simulator)'}
+                  </p>
+                </div>
+                <div className="flex-[2_1_220px] text-sm space-y-1">
+                  <OnlineBar
+                    online={olt.onlineCount}
+                    los={olt.losCount}
+                    dyingGasp={olt.dyingGaspCount}
+                    offline={olt.offlineCount}
+                    total={olt.onuCount}
+                  />
+                  <p className="text-[13px] muted">
+                    {!olt.enabled
+                      ? 'Sync otomatis dimatikan'
+                      : olt.lastSyncAt
+                        ? `Sync ${timeAgo(olt.lastSyncAt)}`
+                        : 'Belum pernah sync'}
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy || syncingId !== null}
+                    onClick={() => void sync(olt.id, olt.name)}
                   >
-                    <div>
-                      <span className="block" style={{ color: 'var(--text-secondary)' }}>
-                        Online
-                      </span>
-                      <span className="font-mono-telemetry font-bold">{olt.onlineCount}</span>
-                    </div>
-                    <div>
-                      <span className="block" style={{ color: 'var(--text-secondary)' }}>
-                        LOS
-                      </span>
-                      <span className="font-mono-telemetry font-bold">{olt.losCount}</span>
-                    </div>
-                    <div>
-                      <span className="block" style={{ color: 'var(--text-secondary)' }}>
-                        DyingGasp
-                      </span>
-                      <span className="font-mono-telemetry font-bold">{olt.dyingGaspCount}</span>
-                    </div>
-                    <div>
-                      <span className="block" style={{ color: 'var(--text-secondary)' }}>
-                        Offline
-                      </span>
-                      <span className="font-mono-telemetry font-bold">{olt.offlineCount}</span>
-                    </div>
-                  </div>
-
-                  <div className="text-xs space-y-0.5" style={{ color: 'var(--text-secondary)' }}>
-                    <div>
-                      Kredensial: Telnet {olt.hasTelnetPassword ? 'Tersimpan' : 'Belum'} | SNMP RO{' '}
-                      {olt.hasSnmpCommunity ? 'Tersimpan' : 'Belum'}
-                    </div>
-                    <div>
-                      Sync terakhir:{' '}
-                      {olt.lastSyncAt
-                        ? `${new Date(olt.lastSyncAt).toLocaleString('id-ID')} (${olt.lastSyncStatus ?? '-'})`
-                        : 'Belum pernah'}
-                    </div>
-                    {olt.lastSyncError && (
-                      <div style={{ color: 'var(--badge-crit-fg)' }}>
-                        Catatan: {olt.lastSyncError}
-                      </div>
-                    )}
-                  </div>
+                    {syncingId === olt.id ? 'Menyinkronkan...' : 'Sync'}
+                  </button>
+                  <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void handleTest(olt)}>
+                    {actionBusyId === olt.id ? 'Menguji...' : 'Uji koneksi'}
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => openForm(olt)}>
+                    Edit
+                  </button>
                 </div>
-
-                <div
-                  className="pt-3 border-t flex flex-wrap items-center justify-between gap-2"
-                  style={{ borderColor: 'var(--border-subtle)' }}
-                >
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleSync(olt)}
-                      className="min-h-[40px] px-3 rounded text-xs font-semibold disabled:opacity-60"
-                      style={{
-                        backgroundColor: 'var(--accent)',
-                        color: 'var(--accent-text-on)'
-                      }}
-                    >
-                      {isBusy ? 'Proses...' : 'Sync Sekarang'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleTest(olt)}
-                      className="min-h-[40px] px-3 rounded border text-xs font-medium disabled:opacity-60"
-                      style={{ borderColor: 'var(--border-strong)' }}
-                    >
-                      Uji Koneksi
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingOlt(olt);
-                        setModalOpen(true);
-                      }}
-                      className="min-h-[40px] px-3 rounded border text-xs font-medium"
-                      style={{ borderColor: 'var(--border-strong)' }}
-                    >
-                      Edit
-                    </button>
-                  </div>
-
-                  {confirmDeleteId === olt.id ? (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleDelete(olt)}
-                        className="min-h-[40px] px-3 rounded text-xs font-semibold"
-                        style={{
-                          backgroundColor: 'var(--badge-crit-bg)',
-                          color: 'var(--badge-crit-fg)',
-                          borderColor: 'var(--badge-crit-border)'
-                        }}
-                      >
-                        Konfirmasi Hapus
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(null)}
-                        className="min-h-[40px] px-2.5 rounded border text-xs"
-                        style={{ borderColor: 'var(--border-strong)' }}
-                      >
-                        Batal
-                      </button>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteId(olt.id)}
-                      className="min-h-[40px] px-3 rounded border text-xs font-medium"
-                      style={{
-                        borderColor: 'var(--border-subtle)',
-                        color: 'var(--text-secondary)'
-                      }}
-                    >
-                      Hapus
-                    </button>
-                  )}
-                </div>
-              </article>
+                {olt.lastSyncError && (
+                  <p className="w-full text-[13px]" style={{ color: 'var(--badge-crit-fg)' }}>
+                    Masalah terakhir: {olt.lastSyncError}
+                  </p>
+                )}
+              </li>
             );
           })}
-        </div>
+        </ul>
       )}
 
       <OltFormModal
@@ -494,6 +227,7 @@ export function OltManagementPage({
         editingOlt={editingOlt}
         onClose={() => setModalOpen(false)}
         onSubmit={handleSave}
+        onDelete={handleDelete}
       />
     </div>
   );

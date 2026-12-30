@@ -20,6 +20,10 @@ Jaringan OLT Lokal (TCP 23 Telnet + UDP 161 SNMPv2c RO ke OLT ZTE & Huawei)
 
 ---
 
+> **Sebelum dipakai:** aplikasi belum punya login. Pastikan hanya jaringan NOC yang bisa membukanya. Lihat [Keamanan](./keamanan.md).
+
+---
+
 ## Prasyarat VM Lokal & Jaringan
 
 1. **Spesifikasi Minimum VM (untuk 18 OLT / 10.000+ ONU):**
@@ -47,7 +51,7 @@ Jaringan OLT Lokal (TCP 23 Telnet + UDP 161 SNMPv2c RO ke OLT ZTE & Huawei)
 Project ini memakai remote GitHub `https://github.com/wisnushaputra/NMS-OLT.git` pada branch `main`.
 Sebelum push, pastikan file rahasia dan database lokal (`.env`, `data/`, `node_modules/`, `dist/`) **tidak** ikut ter-commit (sudah diatur di `.gitignore`).
 
-Jalankan di komputer lokal (PowerShell / terminal di folder `d:\Kerja\NMS OLT`):
+Jalankan di komputer lokal, di folder project:
 
 ```powershell
 git status
@@ -57,11 +61,11 @@ Pastikan tidak ada file `.env` atau folder `data/` di daftar perubahan, lalu com
 
 ```powershell
 git add .
-git commit -m "chore: add production Dockerfile and Dokploy deployment guide"
+git commit -m "<ringkasan perubahan>"
 git push origin main
 ```
 
-> Catatan: Repository sudah menyertakan [Dockerfile](./Dockerfile) dan [.dockerignore](./.dockerignore) di root agar Dokploy langsung bisa mem-build seluruh monorepo (`@nms-olt/shared`, `@nms-olt/olt-drivers`, `@nms-olt/api`, `@nms-olt/web`) menjadi satu container ringan.
+> Catatan: Repository sudah menyertakan [Dockerfile](../Dockerfile) dan [.dockerignore](../.dockerignore) di root agar Dokploy langsung bisa mem-build seluruh monorepo (`@nms-olt/shared`, `@nms-olt/olt-drivers`, `@nms-olt/api`, `@nms-olt/web`) menjadi satu container ringan.
 
 ---
 
@@ -133,6 +137,7 @@ DATABASE_URL=postgresql://nms:<PASSWORD_ANDA>@<NAMA_SERVICE_DB_INTERNAL>:5432/nm
 APP_SECRET=<HASIL_64_KARAKTER_HEX_ACAK>
 DISABLE_SCHEDULER=false
 SYNC_CONCURRENCY=4
+FULL_SYNC_INTERVAL_SEC=900
 DB_POOL_MAX=20
 ```
 
@@ -264,8 +269,11 @@ Di Dokploy pada service `nms-olt-db` -> buka tab **Backups** -> tambahkan jadwal
 - Ingat: akses OLT hanya membutuhkan koneksi **keluar** dari container menuju OLT pada **TCP 23** (Telnet) dan **UDP 161** (SNMP).
 
 ### 3. Data OLT dari Laptop Tidak Muncul di VM
-Database PGlite di laptop tersimpan lokal di `./data/pgdata` dan sengaja tidak di-push ke GitHub demi keamanan kredensial. Setelah aplikasi live di VM PostgreSQL, cukup daftarkan kembali OLT di menu **Daftar OLT** (otomatis terenkripsi dengan `APP_SECRET` baru milik VM) dan klik **Sync Sekarang** untuk menarik ulang seluruh ONU langsung dari OLT dalam kondisi read-only.
+Database PGlite di laptop tersimpan lokal di `apps/api/data/pgdata` dan sengaja tidak di-push ke GitHub demi keamanan kredensial. Setelah aplikasi live di VM PostgreSQL, cukup daftarkan kembali OLT di menu **Daftar OLT** (otomatis terenkripsi dengan `APP_SECRET` baru milik VM) dan klik **Sync Sekarang** untuk menarik ulang seluruh ONU langsung dari OLT.
 
 ### 4. Tuning Kinerja 18 OLT / 10.000+ ONU
 - Default `SYNC_CONCURRENCY=4` mem-poll 4 OLT secara paralel tiap siklus scheduler agar CPU/network VM tidak melonjak sekaligus. Jika VM memakai 4+ vCPU dan jaringan lokal cepat, angka ini bisa dinaikkan ke `6` di tab **Environment**.
+- **Restart modem** adalah satu-satunya perintah tulis yang dikirim aplikasi ke OLT (`pon-onu-mng` + `reboot` di ZTE, `ont reset` di Huawei). Akun Telnet perlu hak untuk perintah itu. Selama aplikasi belum punya login, batasi akses jaringannya karena siapa pun yang bisa membuka halaman bisa me-restart modem.
+- **Riwayat sync** (Daftar OLT) mencatat setiap command Telnet dan SNMP yang dikirim aplikasi ke OLT, tanpa username dan password, selama 30 hari.
+- Pada mode Hybrid/SNMP, **Interval Sync** tiap OLT hanya membaca status ONU (disarankan `180` detik). Nama, SN, dan redaman dibaca lewat sync penuh tiap `FULL_SYNC_INTERVAL_SEC` (default `900` detik).
 - Jika ada OLT yang SNMP-nya aktif (seperti ZTE dengan community RO), gunakan `Sync Mode: Hybrid (SNMP + Telnet)` agar polling status & redaman cepat via SNMP dan Telnet hanya menangani pengambilan IP Remote / PPPoE.

@@ -6,13 +6,14 @@ import type {
   SyncMode,
   UpdateOltInput
 } from '@nms-olt/shared';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 
 interface OltFormModalProps {
   open: boolean;
   editingOlt: OltSummary | null;
   onClose: () => void;
   onSubmit: (payload: CreateOltInput | UpdateOltInput, editingId?: number) => Promise<void>;
+  onDelete: (olt: OltSummary) => Promise<void>;
 }
 
 const DEFAULT_TEMPLATE: Record<OltBrand, string> = {
@@ -31,7 +32,31 @@ const PROFILE_OPTIONS: Record<OltBrand, Array<{ value: OltModelProfile; label: s
   ]
 };
 
-export function OltFormModal({ open, editingOlt, onClose, onSubmit }: OltFormModalProps) {
+function Field({
+  id,
+  label,
+  hint,
+  children
+}: {
+  id: string;
+  label: string;
+  hint?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div>
+      <label htmlFor={id} className="block text-sm font-medium mb-1">
+        {label}
+      </label>
+      {children}
+      {hint && <p className="mt-1 text-xs muted">{hint}</p>}
+    </div>
+  );
+}
+
+const KEEP = 'Kosongkan jika tidak berubah';
+
+export function OltFormModal({ open, editingOlt, onClose, onSubmit, onDelete }: OltFormModalProps) {
   const [name, setName] = useState('');
   const [brand, setBrand] = useState<OltBrand>('zte');
   const [modelProfile, setModelProfile] = useState<OltModelProfile>('zte_c6xx');
@@ -47,11 +72,15 @@ export function OltFormModal({ open, editingOlt, onClose, onSubmit }: OltFormMod
   const [pollIntervalSec, setPollIntervalSec] = useState('300');
   const [enableBgWanIp, setEnableBgWanIp] = useState(true);
   const [enabled, setEnabled] = useState(true);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    setShowAdvanced(false);
+    setConfirmDelete(false);
     if (editingOlt) {
       setName(editingOlt.name);
       setBrand(editingOlt.brand);
@@ -105,9 +134,6 @@ export function OltFormModal({ open, editingOlt, onClose, onSubmit }: OltFormMod
     setBrand(nextBrand);
     setModelProfile(PROFILE_OPTIONS[nextBrand][0]!.value);
     setWanIpCommandTemplate(DEFAULT_TEMPLATE[nextBrand]);
-    if (!editingOlt) {
-      setSyncMode(nextBrand === 'zte' ? 'hybrid' : 'telnet_only');
-    }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -143,331 +169,220 @@ export function OltFormModal({ open, editingOlt, onClose, onSubmit }: OltFormMod
     }
   };
 
-  const inputStyle = {
-    backgroundColor: 'var(--bg-page)',
-    color: 'var(--text-primary)',
-    borderColor: 'var(--border-strong)'
-  };
+  // New OLTs need the credentials their mode uses; for existing ones, blank keeps the saved value.
+  const needsTelnet = !editingOlt && (syncMode === 'hybrid' || syncMode === 'telnet_only');
+  const needsSnmp = !editingOlt && (syncMode === 'hybrid' || syncMode === 'snmp_only');
+
+  const text = (
+    id: string,
+    value: string,
+    onChange: (v: string) => void,
+    props: React.InputHTMLAttributes<HTMLInputElement> = {}
+  ) => (
+    <input
+      id={id}
+      type="text"
+      autoComplete="off"
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="field"
+      {...props}
+    />
+  );
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: 'rgba(15, 23, 42, 0.55)' }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="olt-modal-title"
-        className="w-full max-w-2xl rounded-lg border shadow-xl max-h-[90vh] overflow-y-auto"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-          color: 'var(--text-primary)'
-        }}
+        className="panel w-full max-w-xl shadow-xl max-h-[92vh] flex flex-col"
       >
-        <div
-          className="px-5 py-4 border-b flex items-center justify-between"
-          style={{ borderColor: 'var(--border-subtle)' }}
+        <h2 id="olt-modal-title" className="px-5 pt-5 pb-3 text-lg font-semibold">
+          {editingOlt ? `Edit ${editingOlt.name}` : 'Tambah OLT'}
+        </h2>
+
+        <form
+          onSubmit={(e) => void handleSubmit(e)}
+          // A rejected field inside the closed section could not be focused, so open it first.
+          onInvalidCapture={(e) => {
+            if ((e.target as HTMLElement).closest('details')) setShowAdvanced(true);
+          }}
+          className="flex flex-col min-h-0"
         >
-          <h2 id="olt-modal-title" className="text-lg font-bold">
-            {editingOlt ? `Edit OLT: ${editingOlt.name}` : 'Tambah OLT Baru'}
-          </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Tutup form OLT"
-            className="min-h-[40px] px-3 rounded border text-sm font-medium"
-            style={{ borderColor: 'var(--border-strong)' }}
-          >
-            Batal
-          </button>
-        </div>
+          <div className="px-5 pb-5 space-y-4 overflow-y-auto">
+            {error && (
+              <div role="alert" className="notice notice-crit">
+                {error}
+              </div>
+            )}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="p-5 space-y-4">
-          {error && (
-            <div
-              role="alert"
-              className="p-3 rounded border text-sm"
-              style={{
-                backgroundColor: 'var(--badge-crit-bg)',
-                color: 'var(--badge-crit-fg)',
-                borderColor: 'var(--badge-crit-border)'
-              }}
-            >
-              {error}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="olt-name" className="block text-sm font-medium mb-1">
-                Nama OLT
-              </label>
-              <input
-                id="olt-name"
-                type="text"
-                required
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="Contoh: OLT-ANTAPANI-01"
-                className="w-full min-h-[42px] px-3 rounded border text-sm"
-                style={inputStyle}
-              />
-            </div>
-
-            <div>
-              <label htmlFor="olt-host" className="block text-sm font-medium mb-1">
-                IP Lokal / Hostname OLT
-              </label>
-              <input
-                id="olt-host"
-                type="text"
-                required
-                value={host}
-                onChange={(e) => setHost(e.target.value)}
-                placeholder="Contoh: 10.10.10.1"
-                className="w-full min-h-[42px] px-3 rounded border text-sm font-mono-telemetry"
-                style={inputStyle}
-              />
-            </div>
-
-            <div>
-              <label htmlFor="olt-brand" className="block text-sm font-medium mb-1">
-                Brand OLT
-              </label>
-              <select
-                id="olt-brand"
-                value={brand}
-                onChange={(e) => handleBrandChange(e.target.value as OltBrand)}
-                className="w-full min-h-[42px] px-3 rounded border text-sm"
-                style={inputStyle}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <Field id="olt-name" label="Nama OLT">
+                {text('olt-name', name, setName, { required: true, autoFocus: true })}
+              </Field>
+              <Field id="olt-host" label="IP OLT">
+                {text('olt-host', host, setHost, { required: true, placeholder: '10.10.10.1' })}
+              </Field>
+              <Field id="olt-brand" label="Merek">
+                <select
+                  id="olt-brand"
+                  value={brand}
+                  onChange={(e) => handleBrandChange(e.target.value as OltBrand)}
+                  className="field"
+                >
+                  <option value="zte">ZTE</option>
+                  <option value="huawei">Huawei</option>
+                </select>
+              </Field>
+              <Field id="olt-profile" label="Seri">
+                <select
+                  id="olt-profile"
+                  value={modelProfile}
+                  onChange={(e) => setModelProfile(e.target.value as OltModelProfile)}
+                  className="field"
+                >
+                  {PROFILE_OPTIONS[brand].map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              <Field id="telnet-user" label="Username Telnet" hint={editingOlt?.hasTelnetUsername ? KEEP : undefined}>
+                {text('telnet-user', telnetUsername, setTelnetUsername, { required: needsTelnet })}
+              </Field>
+              <Field id="telnet-pass" label="Password Telnet" hint={editingOlt?.hasTelnetPassword ? KEEP : undefined}>
+                {text('telnet-pass', telnetPassword, setTelnetPassword, {
+                  type: 'password',
+                  autoComplete: 'new-password',
+                  required: needsTelnet
+                })}
+              </Field>
+              <Field
+                id="snmp-comm"
+                label="SNMP community (read-only)"
+                hint={editingOlt?.hasSnmpCommunity ? KEEP : undefined}
               >
-                <option value="zte">ZTE</option>
-                <option value="huawei">Huawei</option>
-              </select>
+                {text('snmp-comm', snmpCommunity, setSnmpCommunity, {
+                  type: 'password',
+                  autoComplete: 'new-password',
+                  required: needsSnmp
+                })}
+              </Field>
             </div>
 
-            <div>
-              <label htmlFor="olt-profile" className="block text-sm font-medium mb-1">
-                Profil Seri / Firmware
-              </label>
-              <select
-                id="olt-profile"
-                value={modelProfile}
-                onChange={(e) => setModelProfile(e.target.value as OltModelProfile)}
-                className="w-full min-h-[42px] px-3 rounded border text-sm"
-                style={inputStyle}
-              >
-                {PROFILE_OPTIONS[brand].map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="olt-sync-mode" className="block text-sm font-medium mb-1">
-                Mode Sinkronisasi
-              </label>
-              <select
-                id="olt-sync-mode"
-                value={syncMode}
-                onChange={(e) => setSyncMode(e.target.value as SyncMode)}
-                className="w-full min-h-[42px] px-3 rounded border text-sm"
-                style={inputStyle}
-              >
-                <option value="hybrid">Hybrid (SNMP RO + Telnet WAN IP)</option>
-                <option value="telnet_only">Telnet Only</option>
-                <option value="snmp_only">SNMP Only (RO)</option>
-                <option value="mock">Simulator (Mock Data Lokal)</option>
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="olt-interval" className="block text-sm font-medium mb-1">
-                Interval Sync (detik)
-              </label>
+            <label className="flex items-center gap-2 text-sm min-h-[36px]">
               <input
-                id="olt-interval"
-                type="number"
-                min={30}
-                max={86400}
-                value={pollIntervalSec}
-                onChange={(e) => setPollIntervalSec(e.target.value)}
-                className="w-full min-h-[42px] px-3 rounded border text-sm font-mono-telemetry"
-                style={inputStyle}
-              />
-            </div>
-          </div>
-
-          <fieldset
-            className="rounded border p-3.5 space-y-3"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <legend className="text-xs font-semibold px-1" style={{ color: 'var(--text-secondary)' }}>
-              Akses Telnet Pribadi (Dienkripsi AES-256-GCM)
-            </legend>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label htmlFor="telnet-user" className="block text-xs font-medium mb-1">
-                  Username Telnet {editingOlt?.hasTelnetUsername ? '(kosongkan jika tetap)' : ''}
-                </label>
-                <input
-                  id="telnet-user"
-                  type="text"
-                  value={telnetUsername}
-                  onChange={(e) => setTelnetUsername(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded border text-sm"
-                  style={inputStyle}
-                />
-              </div>
-
-              <div>
-                <label htmlFor="telnet-pass" className="block text-xs font-medium mb-1">
-                  Password Telnet {editingOlt?.hasTelnetPassword ? '(kosongkan jika tetap)' : ''}
-                </label>
-                <input
-                  id="telnet-pass"
-                  type="password"
-                  value={telnetPassword}
-                  onChange={(e) => setTelnetPassword(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded border text-sm"
-                  style={inputStyle}
-                />
-              </div>
-
-              <div>
-                <label htmlFor="telnet-port" className="block text-xs font-medium mb-1">
-                  Port Telnet
-                </label>
-                <input
-                  id="telnet-port"
-                  type="number"
-                  value={telnetPort}
-                  onChange={(e) => setTelnetPort(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded border text-sm font-mono-telemetry"
-                  style={inputStyle}
-                />
-              </div>
-
-              <div>
-                <label htmlFor="telnet-enable" className="block text-xs font-medium mb-1">
-                  Enable Password (Opsional)
-                </label>
-                <input
-                  id="telnet-enable"
-                  type="password"
-                  value={telnetEnablePassword}
-                  onChange={(e) => setTelnetEnablePassword(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded border text-sm"
-                  style={inputStyle}
-                />
-              </div>
-            </div>
-          </fieldset>
-
-          <fieldset
-            className="rounded border p-3.5 space-y-3"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <legend className="text-xs font-semibold px-1" style={{ color: 'var(--text-secondary)' }}>
-              SNMPv2c Read-Only & Template Command IP Remote
-            </legend>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div className="sm:col-span-2">
-                <label htmlFor="snmp-comm" className="block text-xs font-medium mb-1">
-                  SNMP Community RO {editingOlt?.hasSnmpCommunity ? '(kosongkan jika tetap)' : ''}
-                </label>
-                <input
-                  id="snmp-comm"
-                  type="password"
-                  value={snmpCommunity}
-                  onChange={(e) => setSnmpCommunity(e.target.value)}
-                  placeholder="Contoh: passnetro"
-                  className="w-full min-h-[40px] px-3 rounded border text-sm"
-                  style={inputStyle}
-                />
-              </div>
-              <div>
-                <label htmlFor="snmp-port" className="block text-xs font-medium mb-1">
-                  Port SNMP
-                </label>
-                <input
-                  id="snmp-port"
-                  type="number"
-                  value={snmpPort}
-                  onChange={(e) => setSnmpPort(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded border text-sm font-mono-telemetry"
-                  style={inputStyle}
-                />
-              </div>
-              <div className="sm:col-span-3">
-                <label htmlFor="wan-template" className="block text-xs font-medium mb-1">
-                  Template Command Cek IP Remote ONU
-                </label>
-                <input
-                  id="wan-template"
-                  type="text"
-                  value={wanIpCommandTemplate}
-                  onChange={(e) => setWanIpCommandTemplate(e.target.value)}
-                  className="w-full min-h-[40px] px-3 rounded border text-xs font-mono-telemetry"
-                  style={inputStyle}
-                />
-              </div>
-            </div>
-          </fieldset>
-
-          <div className="flex flex-wrap gap-6 pt-1">
-            <label htmlFor="olt-bg-wan" className="inline-flex items-center gap-2 text-sm">
-              <input
-                id="olt-bg-wan"
-                type="checkbox"
-                checked={enableBgWanIp}
-                onChange={(e) => setEnableBgWanIp(e.target.checked)}
-                className="w-4 h-4"
-              />
-              <span>Tarik IP Remote bertahap di background (ONU Online)</span>
-            </label>
-
-            <label htmlFor="olt-enabled" className="inline-flex items-center gap-2 text-sm">
-              <input
-                id="olt-enabled"
                 type="checkbox"
                 checked={enabled}
                 onChange={(e) => setEnabled(e.target.checked)}
                 className="w-4 h-4"
               />
-              <span>Aktifkan sync terjadwal</span>
+              Sync otomatis
             </label>
+
+            <details
+              open={showAdvanced}
+              onToggle={(e) => setShowAdvanced(e.currentTarget.open)}
+              className="border-t pt-3"
+              style={{ borderColor: 'var(--border-subtle)' }}
+            >
+              <summary className="text-sm font-medium min-h-[32px]">Pengaturan lanjutan</summary>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3">
+                <Field id="olt-sync-mode" label="Cara mengambil data">
+                  <select
+                    id="olt-sync-mode"
+                    value={syncMode}
+                    onChange={(e) => setSyncMode(e.target.value as SyncMode)}
+                    className="field"
+                  >
+                    <option value="hybrid">SNMP dan Telnet (disarankan)</option>
+                    <option value="snmp_only">SNMP saja</option>
+                    <option value="telnet_only">Telnet saja</option>
+                    <option value="mock">Simulator</option>
+                  </select>
+                </Field>
+                <Field
+                  id="olt-interval"
+                  label="Jeda cek status (detik)"
+                  hint="Saran 180. Nama, SN, dan redaman dibaca terpisah, bawaan tiap 15 menit."
+                >
+                  {text('olt-interval', pollIntervalSec, setPollIntervalSec, { type: 'number', min: 30, max: 86400 })}
+                </Field>
+                <Field id="telnet-port" label="Port Telnet">
+                  {text('telnet-port', telnetPort, setTelnetPort, { type: 'number' })}
+                </Field>
+                <Field id="snmp-port" label="Port SNMP">
+                  {text('snmp-port', snmpPort, setSnmpPort, { type: 'number' })}
+                </Field>
+                <Field id="telnet-enable" label="Password enable (opsional)">
+                  {text('telnet-enable', telnetEnablePassword, setTelnetEnablePassword, {
+                    type: 'password',
+                    autoComplete: 'new-password'
+                  })}
+                </Field>
+                <div className="sm:col-span-2">
+                  <Field id="wan-template" label="Perintah untuk membaca IP remote">
+                    {text('wan-template', wanIpCommandTemplate, setWanIpCommandTemplate)}
+                  </Field>
+                </div>
+                <label className="sm:col-span-2 flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={enableBgWanIp}
+                    onChange={(e) => setEnableBgWanIp(e.target.checked)}
+                    className="w-4 h-4"
+                  />
+                  Baca IP remote ONU secara bertahap
+                </label>
+              </div>
+            </details>
           </div>
 
           <div
-            className="pt-4 border-t flex justify-end gap-3"
+            className="px-5 py-4 border-t flex flex-wrap items-center gap-2.5"
             style={{ borderColor: 'var(--border-subtle)' }}
           >
-            <button
-              type="button"
-              onClick={onClose}
-              className="min-h-[44px] px-4 rounded-md border text-sm font-medium"
-              style={{ borderColor: 'var(--border-strong)' }}
-            >
-              Batal
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="min-h-[44px] px-5 rounded-md text-sm font-semibold disabled:opacity-60"
-              style={{
-                backgroundColor: 'var(--accent)',
-                color: 'var(--accent-text-on)'
-              }}
-            >
-              {submitting ? 'Menyimpan...' : editingOlt ? 'Simpan Perubahan' : 'Simpan OLT'}
-            </button>
+            {editingOlt && !confirmDelete && (
+              <button type="button" className="btn btn-danger" onClick={() => setConfirmDelete(true)}>
+                Hapus OLT
+              </button>
+            )}
+            {editingOlt && confirmDelete ? (
+              <>
+                <p className="text-sm flex-1 min-w-[200px]">
+                  Hapus {editingOlt.name} beserta data {editingOlt.onuCount.toLocaleString('id-ID')} ONU-nya?
+                </p>
+                <button type="button" className="btn" onClick={() => setConfirmDelete(false)}>
+                  Jangan hapus
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={submitting}
+                  onClick={async () => {
+                    setSubmitting(true);
+                    await onDelete(editingOlt);
+                    setSubmitting(false);
+                  }}
+                >
+                  {submitting ? 'Menghapus...' : 'Ya, hapus'}
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="btn ml-auto" onClick={onClose}>
+                  Batal
+                </button>
+                <button type="submit" className="btn btn-primary" disabled={submitting}>
+                  {submitting ? 'Menyimpan...' : 'Simpan'}
+                </button>
+              </>
+            )}
           </div>
         </form>
       </div>

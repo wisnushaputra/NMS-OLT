@@ -317,11 +317,10 @@ export function OnuHistorySection({ onuId, refreshKey }: OnuHistorySectionProps)
   return (
     <section
       aria-label="Riwayat redaman dan kejadian down"
-      className="rounded-md border p-3.5 space-y-3"
-      style={{ borderColor: 'var(--border-subtle)' }}
+      className="space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold">Riwayat Redaman & Kejadian Down</h3>
+        <h3 className="text-sm font-semibold">Riwayat redaman dan gangguan</h3>
         <div className="inline-flex rounded border overflow-hidden" style={{ borderColor: 'var(--border-strong)' }}>
           {([7, 14, 30] as const).map((opt) => {
             const active = days === opt;

@@ -1,8 +1,8 @@
 # DESIGN.md: Passnet NMS OLT Console
 
 ## Visual Direction
-- **Identity:** Precision Telecom NOC Console matching the Passnet NMS visual world: deep slate-navy dark canvas, structured sidebar navigation, steel-blue primary actions, icon-paired KPI summary cards, high-density ONU table, and docked bottom inspector with optical history chart.
-- **Liveliness Dials:** `ENERGY 1` (calm operational clarity), `RHYTHM 2` (structured telemetry strip above dense operational panel and docked bottom inspector), `MOTION 1` (subtle hover, focus, and sidebar transitions, disabled under `prefers-reduced-motion`).
+- **Identity:** Precision Telecom NOC Console matching the Passnet NMS visual world: deep slate-navy dark canvas, structured sidebar navigation, steel-blue primary actions, one row of filter tabs with counts, high-density ONU table, and a detail drawer with optical history chart.
+- **Liveliness Dials:** `ENERGY 1` (calm operational clarity), `RHYTHM 2` (one filter row above a dense operational table), `MOTION 1` (subtle hover, focus, and sidebar transitions, disabled under `prefers-reduced-motion`).
 - **Themes:** Dual working Dark (default slate-navy `#151D2B` for 24/7 NOC monitoring) and cohesive slate-blue Light companion (`#F1F4F8`), persisted in `localStorage`.
 
 ## Palette & Verified WCAG AA Contrast
@@ -29,5 +29,8 @@
 
 ## Rationale Log (R-31)
 - **Why deep slate-navy + steel-blue accents:** Matches the user's Passnet NMS reference while keeping contrast high (`>= 5.3:1`) without neon eye strain.
-- **Why left sidebar + slim topbar:** Keeps primary navigation anchored on the left and frees the top workspace header for breadcrumb, title, and the 4-card KPI strip.
-- **Why docked 2-column bottom inspector on `Data ONU`:** Lets engineers click any row to inspect details and 7-30 day optical trend immediately below the table without leaving page context, while keeping the full slide-over drawer available for deep inspection.
+- **Why five menu entries:** Topology is a second view of Status PON, and sync history belongs to Daftar OLT. Badges appear only for things that need action (dead PON ports, unconfigured modems).
+- **Why one filter row per page:** Each condition is filtered in exactly one place (the tab row, which also shows the counts). No KPI cards, status dropdown, or chips that repeat it.
+- **Why rows open details:** Clicking a row opens the ONU drawer; copy buttons appear on hover or focus. Normal readings stay neutral so weak, critical, and down states are what stands out.
+- **Why bottom navigation on phones:** Field technicians reach every page with one thumb tap.
+- **Shared pieces:** `components/ui.tsx` (header, tabs, drawer, copy, empty/error states) and the component classes in `styles/index.css`.

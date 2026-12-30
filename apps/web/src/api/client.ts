@@ -14,6 +14,7 @@ import type {
   OpticalHealth,
   PonPortHealth,
   SyncLogRecord,
+  UnconfiguredOnuResponse,
   UpdateOltInput
 } from '@nms-olt/shared';
 
@@ -76,6 +77,13 @@ export const apiClient = {
     return requestJson<{ item: OnuRecord }>(`/api/onus/${id}/refresh`, { method: 'POST' });
   },
 
+  restartOnu(id: number, onuKey: string): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>(`/api/onus/${id}/restart`, {
+      method: 'POST',
+      body: JSON.stringify({ onuKey })
+    });
+  },
+
   getOnuHistory(id: number, days: 7 | 14 | 30 = 7): Promise<OnuHistoryResponse> {
     return requestJson<OnuHistoryResponse>(`/api/onus/${id}/history?days=${days}`);
   },
@@ -116,9 +124,12 @@ export const apiClient = {
     });
   },
 
-  listSyncLogs(oltId?: number): Promise<{ items: SyncLogRecord[] }> {
-    const qs = oltId ? `?oltId=${oltId}` : '';
-    return requestJson<{ items: SyncLogRecord[] }>(`/api/sync-logs${qs}`);
+  listSyncLogs(filters: Record<'oltId' | 'syncType' | 'status' | 'search', string>): Promise<{
+    items: SyncLogRecord[];
+  }> {
+    const params = new URLSearchParams({ limit: '100' });
+    for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
+    return requestJson<{ items: SyncLogRecord[] }>(`/api/sync-logs?${params}`);
   },
 
   getOltPonStatus(params?: {
@@ -132,6 +143,17 @@ export const apiClient = {
     if (params?.ponHealth) sp.set('ponHealth', params.ponHealth);
     const qs = sp.toString();
     return requestJson<OltPonOverviewResponse>(`/api/olts/pon-status${qs ? `?${qs}` : ''}`);
+  },
+
+  listUnconfiguredOnus(): Promise<UnconfiguredOnuResponse> {
+    return requestJson<UnconfiguredOnuResponse>('/api/unconfigured-onus');
+  },
+
+  scanUnconfiguredOnus(oltId?: number): Promise<UnconfiguredOnuResponse> {
+    return requestJson<UnconfiguredOnuResponse>('/api/unconfigured-onus/scan', {
+      method: 'POST',
+      body: JSON.stringify(oltId ? { oltId } : {})
+    });
   },
 
   getDuplicates(params?: {

@@ -9,15 +9,19 @@ import {
   parseZteOnuDetailOutput,
   parseZteOnuStateOutput,
   parseZteOpticalOutput,
+  parseZteUnconfiguredOutput,
   parseZteWanIpOutput,
   scaleZteOpticalSnmpValue
 } from '../parsers/zte-parser.js';
-import { SnmpClient } from '../snmp/snmp-client.js';
+import { SnmpClient, readOpticalByIndex, walkOnuStatus } from '../snmp/snmp-client.js';
+import { fetchStatusViaSnmp } from '../snmp/status-sync.js';
+import { assertRestartAccepted, assertRestartTarget } from '../telnet/restart-guard.js';
 import { TelnetClient } from '../telnet/telnet-client.js';
 import type {
   DriverOnuRecord,
   DriverSingleOnuResult,
   DriverSyncResult,
+  DriverUnconfiguredOnu,
   DriverWanIpResult,
   OltDriver,
   OltDriverConfig
@@ -104,6 +108,39 @@ export class ZteDriver implements OltDriver {
     return this.fetchInventoryViaSnmp();
   }
 
+  async fetchStatus(needsOptical: (onuKey: string) => boolean): Promise<DriverSyncResult> {
+    if (!this.config.snmpCommunity) {
+      throw new Error('SNMP community wajib diisi untuk mode SNMP/Hybrid');
+    }
+    const oids = this.config.modelProfile === 'zte_c3xx' ? ZTE_C3XX_OIDS : ZTE_C6XX_OIDS;
+    const snmp = new SnmpClient({
+      host: this.config.host,
+      port: this.config.snmpPort,
+      community: this.config.snmpCommunity,
+      timeoutMs: 10000
+    });
+    try {
+      return await fetchStatusViaSnmp(
+        snmp,
+        {
+          statusOid: oids.onuPhaseState,
+          causeOid: oids.onuLastDownCause,
+          rxPowerOid: oids.onuRxPower,
+          decodePon: decodeZteIfIndexToPon,
+          scaleRxPower: scaleZteOpticalSnmpValue,
+          parseStatus: (rawValue, rawCause) => {
+            const rawStatus = toUtf8(rawValue);
+            const lastDownCause = mapZteLastDownCause(toUtf8(rawCause ?? ''));
+            return { rawStatus, lastDownCause, status: normalizeZteStatus(rawStatus, lastDownCause) };
+          }
+        },
+        needsOptical
+      );
+    } finally {
+      snmp.close();
+    }
+  }
+
   private async fetchInventoryViaSnmp(): Promise<DriverSyncResult> {
     if (!this.config.snmpCommunity) {
       throw new Error('SNMP community wajib diisi untuk mode SNMP/Hybrid');
@@ -114,7 +151,7 @@ export class ZteDriver implements OltDriver {
       host: this.config.host,
       port: this.config.snmpPort,
       community: this.config.snmpCommunity,
-      timeoutMs: 8000
+      timeoutMs: 10000
     });
 
     const warnings: string[] = [];
@@ -157,18 +194,17 @@ export class ZteDriver implements OltDriver {
     };
 
     try {
-      const [names, descs, sns, states] = await Promise.all([
-        snmp.subtreeWalk(oids.onuName),
-        snmp.subtreeWalk(oids.onuDesc).catch(() => []),
-        snmp.subtreeWalk(oids.onuSn).catch((err) => {
-          warnings.push(`SNMP serial walk skipped: ${(err as Error).message}`);
-          return [];
-        }),
-        snmp.subtreeWalk(oids.onuPhaseState).catch((err) => {
-          warnings.push(`SNMP status walk skipped: ${(err as Error).message}`);
-          return [];
-        })
-      ]);
+      // One walk at a time: OLT SNMP agents drop requests when several walks run in parallel.
+      const names = await snmp.subtreeWalk(oids.onuName);
+      const descs = await snmp.subtreeWalk(oids.onuDesc).catch((err) => {
+        warnings.push(`SNMP description walk skipped: ${(err as Error).message}`);
+        return [];
+      });
+      const sns = await snmp.subtreeWalk(oids.onuSn).catch((err) => {
+        warnings.push(`SNMP serial walk skipped: ${(err as Error).message}`);
+        return [];
+      });
+      const states = await walkOnuStatus(snmp, oids.onuPhaseState, names.length);
 
       for (const vb of names) {
         const idx = extractIndex(vb.oid, oids.onuName);
@@ -196,7 +232,10 @@ export class ZteDriver implements OltDriver {
         rec.rawSnHex = formatted.rawSnHex;
       }
 
-      const downCauses = await snmp.subtreeWalk(oids.onuLastDownCause).catch(() => []);
+      const downCauses = await snmp.subtreeWalk(oids.onuLastDownCause).catch((err) => {
+        warnings.push(`SNMP last-down-cause walk skipped: ${(err as Error).message}`);
+        return [];
+      });
       for (const vb of downCauses) {
         const idx = extractIndex(vb.oid, oids.onuLastDownCause);
         if (!idx) continue;
@@ -213,15 +252,22 @@ export class ZteDriver implements OltDriver {
         rec.status = normalizeZteStatus(raw, rec.lastDownCause);
       }
 
-      const rxPowerList = await snmp.subtreeWalk(oids.onuRxPower).catch((err) => {
-        warnings.push(`SNMP optical Rx walk skipped: ${(err as Error).message}`);
-        return [];
-      });
-      for (const vb of rxPowerList) {
-        const idx = extractIndex(vb.oid, oids.onuRxPower);
+      // Down ONUs have no optical level, so only ONLINE ones are queried.
+      const onlineByIndex = new Map<string, DriverOnuRecord>();
+      for (const vb of states) {
+        const idx = extractIndex(vb.oid, oids.onuPhaseState);
         if (!idx) continue;
         const rec = getOrCreate(idx.ifIndex, idx.onuNum);
-        rec.rxPowerDbm = scaleZteOpticalSnmpValue(Number(vb.value));
+        if (rec.status === 'ONLINE') onlineByIndex.set(`${idx.ifIndex}.${idx.onuNum}`, rec);
+      }
+      const optical = await readOpticalByIndex(snmp, oids.onuRxPower, [...onlineByIndex.keys()]);
+      for (const [index, value] of optical.values) {
+        onlineByIndex.get(index)!.rxPowerDbm = scaleZteOpticalSnmpValue(Number(value));
+      }
+      if (optical.error) {
+        warnings.push(
+          `SNMP optical Rx walk skipped: ${optical.error.message} (terbaca ${optical.values.size}/${onlineByIndex.size} ONU online)`
+        );
       }
 
       return {
@@ -286,6 +332,78 @@ export class ZteDriver implements OltDriver {
         onus,
         warnings
       };
+    } finally {
+      telnet.close();
+    }
+  }
+
+  async fetchUnconfiguredOnus(): Promise<DriverUnconfiguredOnu[]> {
+    if (!this.config.telnetUsername || !this.config.telnetPassword) {
+      throw new Error('Kredensial Telnet diperlukan untuk mendeteksi modem belum terkonfigurasi');
+    }
+    const telnet = new TelnetClient({ host: this.config.host, port: this.config.telnetPort });
+    try {
+      await telnet.connect();
+      await telnet.login(
+        this.config.telnetUsername,
+        this.config.telnetPassword,
+        this.config.telnetEnablePassword
+      );
+      await telnet.exec('terminal length 0').catch(() => undefined);
+      const commands = ['show gpon onu uncfg', 'show pon onu uncfg'];
+      if (this.config.modelProfile === 'zte_c6xx') commands.reverse();
+      const first = await telnet.exec(commands[0]!, 20000);
+      const unsupported = /invalid input|%error|unknown command|incomplete command/i.test(first);
+      return parseZteUnconfiguredOutput(
+        unsupported ? await telnet.exec(commands[1]!, 20000) : first
+      );
+    } finally {
+      telnet.close();
+    }
+  }
+
+  async restartOnu(onuKey: string, expectedSerial: string): Promise<void> {
+    if (!this.config.telnetUsername || !this.config.telnetPassword) {
+      throw new Error('Kredensial Telnet diperlukan untuk restart ONU');
+    }
+    const key = parseOnuKey(onuKey).onuKey;
+    const interfaces = [`gpon-onu_${key}`, `gpon_onu-${key}`];
+    if (this.config.modelProfile === 'zte_c6xx') interfaces.reverse();
+
+    const telnet = new TelnetClient({ host: this.config.host, port: this.config.telnetPort });
+    try {
+      await telnet.connect();
+      await telnet.login(
+        this.config.telnetUsername,
+        this.config.telnetPassword,
+        this.config.telnetEnablePassword
+      );
+      await telnet.exec('terminal length 0');
+
+      let detail = '';
+      for (const iface of interfaces) {
+        detail = await telnet.exec(`show gpon onu detail-info ${iface}`, 10000);
+        if (!/%Code|%Error|Invalid input/i.test(detail)) break;
+      }
+      const live = parseZteOnuDetailOutput(detail);
+      assertRestartTarget(key, expectedSerial, {
+        serialNumber: live.serialNumber,
+        online: live.status === 'ONLINE',
+        readable: live.onuKey === key
+      });
+
+      // `reboot` restarts the modem only in ONU mode; anywhere else it restarts the whole OLT.
+      // Send it only when the prompt itself names this ONU, e.g. "OLT(gpon-onu-mng 1/2/3:4)#".
+      const inOnuMode = new RegExp(`\\([a-z_-]*onu[-_]mng[ _-]+(?:gpon[-_]onu[-_])?${key}\\)#$`, 'i');
+      await telnet.exec('configure terminal');
+      for (const iface of interfaces) {
+        await telnet.exec(`pon-onu-mng ${iface}`);
+        if (inOnuMode.test(telnet.lastPrompt)) break;
+      }
+      if (!inOnuMode.test(telnet.lastPrompt)) {
+        throw new Error('Restart dibatalkan: OLT tidak masuk ke mode ONU, jadi perintah tidak dikirim');
+      }
+      assertRestartAccepted(await telnet.execConfirmed('reboot', 20000));
     } finally {
       telnet.close();
     }

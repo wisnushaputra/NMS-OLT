@@ -3,6 +3,7 @@ import type {
   DriverOnuRecord,
   DriverSingleOnuResult,
   DriverSyncResult,
+  DriverUnconfiguredOnu,
   DriverWanIpResult,
   OltDriver,
   OltDriverConfig
@@ -165,6 +166,29 @@ export class MockOltDriver implements OltDriver {
       onus,
       warnings: []
     };
+  }
+
+  async fetchUnconfiguredOnus(): Promise<DriverUnconfiguredOnu[]> {
+    const isHuawei = this.config.brand === 'huawei';
+    const frame = isHuawei ? 0 : 1;
+    const suffix = (0xc0de0000 + this.config.id).toString(16).toUpperCase();
+    const { onus } = await this.fetchInventory();
+    const moved = onus.find((o) => o.status !== 'ONLINE');
+    return [
+      {
+        frame,
+        slot: 1,
+        port: 2,
+        serialNumber: isHuawei ? `HWTC-${suffix}` : `ZTEG${suffix}`,
+        model: isHuawei ? 'HG8245H5' : null
+      },
+      // A modem already provisioned elsewhere, plugged into a different port.
+      ...(moved ? [{ frame, slot: 2, port: 3, serialNumber: moved.serialNumber, model: null }] : [])
+    ];
+  }
+
+  async restartOnu(): Promise<void> {
+    // Nothing to restart in the simulator.
   }
 
   async fetchSingleOnu(onuKey: string): Promise<DriverSingleOnuResult> {

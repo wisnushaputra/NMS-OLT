@@ -1,7 +1,8 @@
-import type { DriverSyncResult, OltDriver } from '@nms-olt/olt-drivers';
+import type { DriverOnuRecord, DriverSyncResult, OltDriver } from '@nms-olt/olt-drivers';
+import { TelnetAuthError } from '@nms-olt/olt-drivers';
 import { detectDuplicates, extractEffectivePppoeUsername, type OltBrand, type OnuStatus } from '@nms-olt/shared';
 import { eq } from 'drizzle-orm';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../config.js';
 import { createDbContext } from '../db/client.js';
 import { ensureSchema } from '../db/migrate.js';
@@ -476,5 +477,254 @@ describe('PGlite Drizzle schema & OltRepository', () => {
     expect(swapped?.serialNumber).toBe('ZTEGNEW0002');
     expect(swapped?.remoteIp).toBeNull();
     expect(swapped?.wanInterfacesJson).toEqual([]);
+  });
+
+  describe('ONU that goes down', () => {
+    const wan = {
+      wanIndex: 1,
+      mode: 'PPPoE',
+      username: 'user@pass.net.id',
+      password: 'pw',
+      serviceName: null,
+      status: 'connected',
+      cvlan: 100,
+      svlan: null,
+      currentIp: '10.253.26.194',
+      currentMask: '255.255.255.255',
+      currentGateway: '10.253.0.1',
+      hostName: null,
+      macAddress: null,
+      ipHostId: 1
+    };
+    const online: DriverOnuRecord = {
+      onuKey: '0/1/0:105',
+      frame: 0,
+      slot: 1,
+      port: 0,
+      onuNumber: 105,
+      name: 'SAKINAH',
+      description: '',
+      serialNumber: 'HWTC-E3454AB3',
+      rxPowerDbm: -25.68,
+      txPowerDbm: 2.1,
+      oltRxPowerDbm: -27,
+      remoteIp: wan.currentIp,
+      wanInterfaces: [wan],
+      status: 'ONLINE',
+      rawStatus: 'online',
+      lastDownCause: null
+    };
+    const down = { status: 'LOS' as const, rawStatus: 'offline', lastDownCause: 'LOSi' };
+
+    async function setup() {
+      const cfg = loadConfig({ pgliteDataDir: 'memory://', disableScheduler: true });
+      const ctx = await createDbContext(cfg);
+      dbContexts.push(ctx);
+      await ensureSchema(ctx);
+      const repo = new OltRepository(ctx.db, cfg.appSecret);
+      const olt = await repo.create({
+        name: 'OLT-DOWN',
+        brand: 'huawei',
+        modelProfile: 'huawei_ma5800',
+        host: '10.10.10.70',
+        syncMode: 'hybrid',
+        snmpPort: 161,
+        snmpVersion: '2c',
+        telnetPort: 23,
+        pollIntervalSec: 300,
+        enableBgWanIp: true,
+        enabled: true
+      });
+      const driver = {
+        testConnection: vi.fn(),
+        fetchInventory: vi.fn(),
+        fetchSingleOnu: vi.fn(),
+        fetchWanIpBatch: vi.fn()
+      };
+      const service = new SyncService(
+        ctx.db,
+        repo,
+        new OltPriorityQueue(),
+        new HistoryService(ctx.db),
+        () => driver as unknown as OltDriver
+      );
+      const sync = (...items: DriverOnuRecord[]) => {
+        driver.fetchInventory.mockResolvedValueOnce({ protocolUsed: 'snmp', warnings: [], onus: items });
+        return service.syncOltInventory(olt.id);
+      };
+      const rows = () => ctx.db.select().from(onus).orderBy(onus.id);
+      return { ctx, repo, olt, driver, service, sync, rows };
+    }
+
+    function expectCleared(row: typeof onus.$inferSelect | undefined) {
+      expect(row).toMatchObject({
+        status: 'LOS',
+        rxPowerDbm: null,
+        txPowerDbm: null,
+        oltRxPowerDbm: null,
+        remoteIp: null,
+        wanIpUpdatedAt: null
+      });
+      // PPPoE identity stays available (duplicate detection), only live values are dropped.
+      expect(row?.wanInterfacesJson).toMatchObject([
+        { username: 'user@pass.net.id', currentIp: null, status: 'disconnected' }
+      ]);
+    }
+
+    it('clears stale optical power and remote IP on full sync', async () => {
+      const t = await setup();
+      await t.sync(online);
+      await t.sync({
+        ...online,
+        ...down,
+        rxPowerDbm: null,
+        txPowerDbm: null,
+        oltRxPowerDbm: null,
+        remoteIp: null,
+        wanInterfaces: undefined
+      });
+      expectCleared((await t.rows())[0]);
+    });
+
+    it('ignores leftover values the OLT still reports for a down ONU', async () => {
+      const t = await setup();
+      await t.sync({ ...online, ...down });
+      expectCleared((await t.rows())[0]);
+    });
+
+    it('keeps last optical power and IP for an ONLINE ONU when a scan misses them', async () => {
+      const t = await setup();
+      await t.sync(online);
+      await t.sync({ ...online, rxPowerDbm: null, remoteIp: null, wanInterfaces: undefined });
+      expect((await t.rows())[0]).toMatchObject({ rxPowerDbm: -25.68, remoteIp: '10.253.26.194' });
+    });
+
+    it('clears them on live refresh', async () => {
+      const t = await setup();
+      await t.sync(online);
+      const row = (await t.rows())[0]!;
+      t.driver.fetchSingleOnu.mockResolvedValue({
+        protocolUsed: 'telnet',
+        onu: { onuKey: online.onuKey, ...down, remoteIp: wan.currentIp }
+      });
+      const item = await t.service.refreshSingleOnu(row.id);
+      expect(item).toMatchObject({ rxPowerDbm: null, remoteIp: null });
+      expect(t.service.hasRecentLiveRefresh(t.olt.id)).toBe(true);
+      expect(t.service.hasRecentLiveRefresh(t.olt.id, Date.now() + 61_000)).toBe(false);
+      expectCleared((await t.rows())[0]);
+    });
+
+    it('does not write an IP from a WAN batch that finishes after the ONU went down', async () => {
+      const t = await setup();
+      await t.sync({ ...online, remoteIp: null, wanInterfaces: [] });
+      t.driver.fetchWanIpBatch.mockImplementation(async () => {
+        await t.ctx.db.update(onus).set({ status: 'LOS' });
+        return new Map([[online.onuKey, { remoteIp: wan.currentIp, wanInterfaces: [wan] }]]);
+      });
+      await t.service.runWanIpBatch(t.olt.id, 5);
+      expect((await t.rows())[0]?.remoteIp).toBeNull();
+    });
+
+    it('stops background Telnet after a rejected login until credentials change or a test succeeds', async () => {
+      const t = await setup();
+      await t.sync({ ...online, remoteIp: null, wanInterfaces: [] });
+      const batch = t.driver.fetchWanIpBatch;
+      batch.mockRejectedValue(new TelnetAuthError('Telnet authentication failed'));
+      const run = () => t.service.runWanIpBatch(t.olt.id, 5);
+
+      await run();
+      await run();
+      expect(batch).toHaveBeenCalledTimes(1);
+      expect(await t.service.isTelnetPaused(t.olt.id)).toBe(true);
+      const logs = await t.ctx.db.select().from(syncLogs).where(eq(syncLogs.status, 'failed'));
+      expect(logs).toHaveLength(1);
+      expect(logs[0]?.message).toMatch(/dijeda/);
+
+      await t.repo.update(t.olt.id, { telnetPassword: 'new-password' });
+      await run();
+      expect(batch).toHaveBeenCalledTimes(2);
+
+      t.driver.testConnection.mockResolvedValue({ ok: true, snmpOk: true, telnetOk: true, details: [], durationMs: 1 });
+      await t.service.testConnection(t.olt.id);
+      await run();
+      expect(batch).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps retrying background Telnet after a non-login failure', async () => {
+      const t = await setup();
+      await t.sync({ ...online, remoteIp: null, wanInterfaces: [] });
+      t.driver.fetchWanIpBatch.mockRejectedValue(new Error('Telnet connection timeout'));
+      await t.service.runWanIpBatch(t.olt.id, 5);
+      await t.service.runWanIpBatch(t.olt.id, 5);
+      expect(t.driver.fetchWanIpBatch).toHaveBeenCalledTimes(2);
+    });
+
+    it('schedules light status syncs between full ones and reads optical only for recovered ONUs', async () => {
+      const t = await setup();
+      const second = { ...online, onuKey: '0/1/0:106', onuNumber: 106, serialNumber: 'HWTC-2' };
+      const statusItem = (o: DriverOnuRecord) => ({
+        ...o, name: '', description: '', serialNumber: '', rxPowerDbm: null, remoteIp: null, wanInterfaces: undefined
+      });
+      const wanted: string[] = [];
+      const fetchStatus = vi.fn(async (needs: (k: string) => boolean) => {
+        const keys = [online.onuKey, second.onuKey, '0/1/0:200'];
+        wanted.push(...keys.filter(needs));
+        return {
+          protocolUsed: 'snmp',
+          warnings: [],
+          onus: [
+            { ...statusItem(online), ...down },
+            { ...statusItem(second), rxPowerDbm: -19 },
+            { ...statusItem(online), onuKey: '0/1/0:200', onuNumber: 200 }
+          ]
+        };
+      });
+      Object.assign(t.driver, { fetchStatus });
+      const inventory = { protocolUsed: 'snmp', warnings: [], onus: [online, { ...second, ...down }] };
+      t.driver.fetchInventory.mockResolvedValue(inventory);
+      const hour = 3_600_000;
+      const run = (ms: number) => t.service.syncOltScheduled(t.olt.id, hour, ms);
+
+      await run(Date.now()); // never synced -> full
+      expect(t.driver.fetchInventory).toHaveBeenCalledTimes(1);
+      const phase = ((t.olt.id * 0.618034) % 1) * hour;
+      const nextSlot = (Math.floor((Date.now() + phase) / hour) + 1) * hour - phase;
+
+      await run(nextSlot - 1);
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      expect(wanted).toEqual([second.onuKey]);
+      const rows = await t.rows();
+      expect(rows).toHaveLength(2); // unknown ONU waits for the full sync, nothing is pruned
+      expect(rows[0]).toMatchObject({ name: 'SAKINAH', serialNumber: 'HWTC-E3454AB3', status: 'LOS', rxPowerDbm: null });
+      expect(rows[1]).toMatchObject({ status: 'ONLINE', rxPowerDbm: -19, serialNumber: 'HWTC-2' });
+
+      // A failing full sync alternates with status syncs instead of blocking them.
+      t.driver.fetchInventory.mockRejectedValue(new Error('timeout'));
+      expect((await run(nextSlot + 1)).ok).toBe(false);
+      expect((await run(nextSlot + 1)).ok).toBe(true);
+      expect(fetchStatus).toHaveBeenCalledTimes(2);
+      await run(nextSlot + 1);
+      expect(t.driver.fetchInventory).toHaveBeenCalledTimes(3);
+    });
+
+    it('checks never-scanned ONUs before rechecking ones known to have no IP', async () => {
+      const t = await setup();
+      const noIp = { ...online, remoteIp: null, wanInterfaces: [] };
+      await t.sync(noIp, { ...noIp, onuKey: '0/1/0:106', onuNumber: 106, serialNumber: 'HWTC-2' });
+      t.driver.fetchWanIpBatch.mockImplementation(
+        async (keys: string[]) => new Map(keys.map((k) => [k, { remoteIp: null, wanInterfaces: [] }]))
+      );
+      await t.service.runWanIpBatch(t.olt.id, 1);
+      await t.service.runWanIpBatch(t.olt.id, 1);
+      const asked = t.driver.fetchWanIpBatch.mock.calls.flatMap((c) => c[0] as string[]);
+      expect(asked.sort()).toEqual(['0/1/0:105', '0/1/0:106']);
+
+      // Both are known to have no IP now: leave the OLT alone until the hourly recheck.
+      await t.service.runWanIpBatch(t.olt.id, 5);
+      expect(t.driver.fetchWanIpBatch).toHaveBeenCalledTimes(2);
+      await t.ctx.db.update(onus).set({ wanIpUpdatedAt: new Date(Date.now() - 61 * 60_000) });
+      await t.service.runWanIpBatch(t.olt.id, 5);
+      expect(t.driver.fetchWanIpBatch).toHaveBeenCalledTimes(3);
+    });
   });
 });

@@ -1,17 +1,25 @@
 import type { OltSummary } from '@nms-olt/shared';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from './api/client';
-import { AppShell, type ActiveTab } from './components/AppShell';
+import { AppShell, TABS, type ActiveTab } from './components/AppShell';
 import { ToastViewport, type ToastInput, type ToastItem } from './components/ToastViewport';
+import { ViewSwitch } from './components/ui';
 import { DuplicatesPage } from './pages/DuplicatesPage';
 import { OltManagementPage } from './pages/OltManagementPage';
 import { OltPonStatusPage } from './pages/OltPonStatusPage';
 import { OnuDashboardPage, type OnuPresetFilter } from './pages/OnuDashboardPage';
 import { SyncLogsPage } from './pages/SyncLogsPage';
+import { UnconfiguredPage } from './pages/UnconfiguredPage';
 import { TopologyPage } from './pages/TopologyPage';
 
+/** The open page lives in the URL, so reload, back and shared links work. */
+function tabFromUrl(): ActiveTab {
+  const id = window.location.hash.slice(1) as ActiveTab;
+  return TABS.includes(id) ? id : 'onus';
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('onus');
+  const [activeTab, setActiveTab] = useState<ActiveTab>(tabFromUrl);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = localStorage.getItem('nms-olt-theme-v2');
     return saved === 'light' ? 'light' : 'dark';
@@ -23,7 +31,7 @@ export function App() {
   const [seedingSimulator, setSeedingSimulator] = useState(false);
   const [dataRevision, setDataRevision] = useState(0);
   const [downPonCount, setDownPonCount] = useState(0);
-  const [duplicateCount, setDuplicateCount] = useState(0);
+  const [unconfiguredCount, setUnconfiguredCount] = useState(0);
   const [onuPresetFilter, setOnuPresetFilter] = useState<OnuPresetFilter | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimersRef = useRef<Map<number, number>>(new Map());
@@ -76,17 +84,17 @@ export function App() {
     setOltsLoading(true);
     setOltsError(null);
     try {
-      const [oltRes, ponRes, dupRes] = await Promise.all([
+      const [oltRes, ponRes, newRes] = await Promise.all([
         apiClient.listOlts(),
         apiClient.getOltPonStatus().catch(() => null),
-        apiClient.getDuplicates({ page: 1, pageSize: 1 }).catch(() => null)
+        apiClient.listUnconfiguredOnus().catch(() => null)
       ]);
       setOlts(oltRes.items);
       if (ponRes) {
         setDownPonCount(ponRes.summary.downPons);
       }
-      if (dupRes) {
-        setDuplicateCount(dupRes.summary.totalGroups);
+      if (newRes) {
+        setUnconfiguredCount(newRes.items.length);
       }
     } catch (err) {
       setOltsError((err as Error).message);
@@ -99,6 +107,27 @@ export function App() {
     void refreshOlts();
   }, [refreshOlts]);
 
+  // Keep counts and sync times current while the page stays open.
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshOlts();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshOlts]);
+
+  useEffect(() => {
+    const onHashChange = () => setActiveTab(tabFromUrl());
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  const goTo = (tab: ActiveTab, preset: OnuPresetFilter | null = null) => {
+    setOnuPresetFilter(preset);
+    setActiveTab(tab);
+    if (tabFromUrl() !== tab) window.location.hash = tab;
+    window.scrollTo({ top: 0 });
+  };
+
   const handleSeedSimulator = async () => {
     setSeedingSimulator(true);
     try {
@@ -110,42 +139,66 @@ export function App() {
     }
   };
 
-  const handleInspectPonOnus = (oltId: number, ponKey: string) => {
-    setOnuPresetFilter({
-      oltId,
-      search: `${ponKey}:`,
-      nonce: Date.now()
-    });
-    setActiveTab('onus');
+  const inspectPonOnus = (oltId: number, ponKey: string) =>
+    goTo('onus', { oltId, search: `${ponKey}:`, nonce: Date.now() });
+
+  const inspectOnu = (oltId: number, onuKey: string) =>
+    goTo('onus', { oltId, search: onuKey, openOnuKey: onuKey, nonce: Date.now() });
+
+  const noOltActions = {
+    onGoToOlts: () => goTo('olts'),
+    onSeedSimulator: handleSeedSimulator,
+    seedingSimulator
   };
 
-  const handleInspectOnu = (oltId: number, onuKey: string) => {
-    setOnuPresetFilter({
-      oltId,
-      search: onuKey,
-      nonce: Date.now()
-    });
-    setActiveTab('onus');
-  };
+  const ponViews = (
+    <ViewSwitch<ActiveTab>
+      label="Tampilan status PON"
+      value={activeTab}
+      onChange={goTo}
+      items={[
+        { id: 'pon-status', label: 'Daftar' },
+        { id: 'topology', label: 'Topologi' }
+      ]}
+    />
+  );
+  const oltViews = (
+    <ViewSwitch<ActiveTab>
+      label="Tampilan OLT"
+      value={activeTab}
+      onChange={goTo}
+      items={[
+        { id: 'olts', label: 'OLT' },
+        { id: 'logs', label: 'Riwayat sync' }
+      ]}
+    />
+  );
 
   return (
     <AppShell
       activeTab={activeTab}
-      onSelectTab={setActiveTab}
+      onSelectTab={goTo}
       theme={theme}
       onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
-      oltCount={olts.length}
       downPonCount={downPonCount}
-      duplicateCount={duplicateCount}
+      unconfiguredCount={unconfiguredCount}
     >
       {activeTab === 'onus' && (
         <OnuDashboardPage
+          key={onuPresetFilter?.nonce ?? 'onus'}
           olts={olts}
           dataRevision={dataRevision}
           presetFilter={onuPresetFilter}
-          onGoToOlts={() => setActiveTab('olts')}
-          onSeedSimulator={handleSeedSimulator}
-          seedingSimulator={seedingSimulator}
+          onNotify={pushToast}
+          {...noOltActions}
+        />
+      )}
+
+      {activeTab === 'unconfigured' && (
+        <UnconfiguredPage
+          onCountChange={setUnconfiguredCount}
+          onInspectOnu={inspectOnu}
+          onGoToOlts={() => goTo('olts')}
           onNotify={pushToast}
         />
       )}
@@ -154,38 +207,28 @@ export function App() {
         <OltPonStatusPage
           olts={olts}
           dataRevision={dataRevision}
-          onInspectPonOnus={handleInspectPonOnus}
-          onGoToOlts={() => setActiveTab('olts')}
-          onSeedSimulator={handleSeedSimulator}
-          seedingSimulator={seedingSimulator}
+          viewSwitch={ponViews}
+          onInspectPonOnus={inspectPonOnus}
           onSyncedOlt={refreshOlts}
           onNotify={pushToast}
+          {...noOltActions}
         />
       )}
 
       {activeTab === 'topology' && (
         <TopologyPage
           olts={olts}
+          oltsLoading={oltsLoading}
           dataRevision={dataRevision}
-          onInspectPonOnus={handleInspectPonOnus}
-          onInspectOnu={handleInspectOnu}
-          onGoToOlts={() => setActiveTab('olts')}
-          onSeedSimulator={handleSeedSimulator}
-          seedingSimulator={seedingSimulator}
-          onSyncedOlt={refreshOlts}
-          onNotify={pushToast}
+          viewSwitch={ponViews}
+          onInspectPonOnus={inspectPonOnus}
+          onInspectOnu={inspectOnu}
+          {...noOltActions}
         />
       )}
 
       {activeTab === 'duplicates' && (
-        <DuplicatesPage
-          olts={olts}
-          dataRevision={dataRevision}
-          onInspectOnu={handleInspectOnu}
-          onGoToOlts={() => setActiveTab('olts')}
-          onSeedSimulator={handleSeedSimulator}
-          seedingSimulator={seedingSimulator}
-        />
+        <DuplicatesPage olts={olts} dataRevision={dataRevision} onInspectOnu={inspectOnu} {...noOltActions} />
       )}
 
       {activeTab === 'olts' && (
@@ -193,6 +236,7 @@ export function App() {
           olts={olts}
           loading={oltsLoading}
           error={oltsError}
+          viewSwitch={oltViews}
           onRefreshOlts={refreshOlts}
           onSeedSimulator={handleSeedSimulator}
           seedingSimulator={seedingSimulator}
@@ -200,7 +244,7 @@ export function App() {
         />
       )}
 
-      {activeTab === 'logs' && <SyncLogsPage olts={olts} />}
+      {activeTab === 'logs' && <SyncLogsPage olts={olts} viewSwitch={oltViews} />}
       <ToastViewport toasts={toasts} onDismiss={dismissToast} />
     </AppShell>
   );

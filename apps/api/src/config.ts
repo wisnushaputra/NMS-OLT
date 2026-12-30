@@ -12,6 +12,8 @@ export interface AppConfig {
   disableScheduler: boolean;
   syncConcurrency: number;
   dbPoolMax: number;
+  /** How often inventory and optical levels are read; status is read every OLT poll interval. */
+  fullSyncIntervalSec: number;
 }
 
 function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -38,6 +40,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       overrides.disableScheduler ?? process.env.DISABLE_SCHEDULER === 'true',
     syncConcurrency:
       overrides.syncConcurrency ?? clampInt(process.env.SYNC_CONCURRENCY, 4, 1, 10),
-    dbPoolMax: overrides.dbPoolMax ?? clampInt(process.env.DB_POOL_MAX, 20, 2, 50)
+    dbPoolMax: overrides.dbPoolMax ?? clampInt(process.env.DB_POOL_MAX, 20, 2, 50),
+    fullSyncIntervalSec:
+      overrides.fullSyncIntervalSec ??
+      clampInt(process.env.FULL_SYNC_INTERVAL_SEC, 900, 300, 86400)
   };
 }

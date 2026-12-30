@@ -4,6 +4,7 @@ import { ZteDriver } from './drivers/zte-driver.js';
 import type { OltDriver, OltDriverConfig } from './types.js';
 
 export * from './types.js';
+export * from './command-trace.js';
 export * from './parsers/zte-parser.js';
 export * from './parsers/huawei-parser.js';
 export * from './telnet/telnet-client.js';

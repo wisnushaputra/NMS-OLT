@@ -1,4 +1,4 @@
-import { createOltDriver, type DriverOnuRecord, type OltDriver, type OltDriverConfig } from '@nms-olt/olt-drivers';
+import { createOltDriver, TelnetAuthError, traceCommands, type DriverOnuRecord, type DriverSyncResult, type OltDriver, type OltDriverConfig } from '@nms-olt/olt-drivers';
 import {
   classifyOpticalPower,
   shouldRecordOpticalSample,
@@ -7,17 +7,76 @@ import {
   type OltSyncTriggerResult,
   type OnuRecord,
   type OnuStatus,
-  type SyncMode
+  type SyncMode,
+  type SyncType,
+  type WanInterfaceInfo
 } from '@nms-olt/shared';
-import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { AppDb } from '../db/client.js';
 import { olts, onus, syncLogs } from '../db/schema.js';
 import { HistoryService, type OpticalSampleInsert, type StatusEventInsert } from './history-service.js';
 import { OltPriorityQueue } from './olt-queue.js';
 import { OltRepository } from './olt-repository.js';
 
+/** Drops live session values but keeps identity (PPPoE username, VLAN) of a down ONU. */
+function disconnectWans(wans: WanInterfaceInfo[]): WanInterfaceInfo[] {
+  return wans.map((w) => ({ ...w, ...DISCONNECTED_WAN }));
+}
+
+const DISCONNECTED_WAN = {
+  status: 'disconnected',
+  currentIp: null,
+  currentMask: null,
+  currentGateway: null
+};
+
+/** A down ONU has no optical signal or IP; some OLTs keep reporting the last known values. */
+function withoutLiveDataIfDown(item: DriverOnuRecord): DriverOnuRecord {
+  if (item.status === 'ONLINE') return item;
+  return {
+    ...item,
+    rxPowerDbm: null,
+    txPowerDbm: null,
+    oltRxPowerDbm: null,
+    remoteIp: null,
+    wanInterfaces: disconnectWans(item.wanInterfaces ?? [])
+  };
+}
+
+const LIVE_REFRESH_QUIET_MS = 60_000;
+/** Long enough for a modem to come back before anyone can restart it again. */
+const RESTART_COOLDOWN_MS = 3 * 60_000;
+const NO_IP_RECHECK_MS = 60 * 60 * 1000;
+
+/** The restart was turned down before anything was sent to the OLT. */
+export class RestartRefusedError extends Error {
+  constructor(
+    message: string,
+    readonly statusCode = 409
+  ) {
+    super(message);
+  }
+}
+
+type OltRow = typeof olts.$inferSelect;
+
+const joinCommands = (commands: string[]): string | null =>
+  commands.length > 0 ? commands.map((c) => c.replace(/\s*\n\s*/g, ' ')).join('\n') : null;
+
+/** Encrypted values are re-salted on every save, so re-entering credentials also changes the key. */
+function telnetCredentialKey(row: OltRow): string {
+  return [row.telnetUsernameEnc, row.telnetPasswordEnc, row.telnetEnablePasswordEnc].join('|');
+}
+
 export class SyncService {
-  private readonly activeFullSyncs = new Set<number>();
+  private readonly activeSyncs = new Set<number>();
+  private readonly lastFullSyncMs = new Map<number, number>();
+  private readonly failedFullSyncs = new Set<number>();
+  /** OLT id -> last Cek Live activity. */
+  private readonly lastLiveRefreshMs = new Map<number, number>();
+  private readonly lastRestartMs = new Map<number, number>();
+  /** OLT id -> credentials the OLT rejected; unattended Telnet stays off until they change. */
+  private readonly rejectedTelnetCreds = new Map<number, string>();
 
   constructor(
     private readonly db: AppDb,
@@ -27,17 +86,139 @@ export class SyncService {
     private readonly driverFactory: (cfg: OltDriverConfig) => OltDriver = createOltDriver
   ) {}
 
+  /** True when an operator used Cek Live on this OLT within the last minute. */
+  hasRecentLiveRefresh(oltId: number, nowMs = Date.now()): boolean {
+    return nowMs - (this.lastLiveRefreshMs.get(oltId) ?? -Infinity) < LIVE_REFRESH_QUIET_MS;
+  }
+
+  private isTelnetRejected(row: OltRow): boolean {
+    return this.rejectedTelnetCreds.get(row.id) === telnetCredentialKey(row);
+  }
+
+  /** Turns an error into a log message, pausing unattended Telnet if the login was rejected. */
+  noteTelnetError(row: OltRow, err: unknown): string {
+    const message = (err as Error).message;
+    if (!(err instanceof TelnetAuthError)) return message;
+    this.rejectedTelnetCreds.set(row.id, telnetCredentialKey(row));
+    return `${message}. Telnet otomatis dijeda agar akun tidak dikunci OLT; perbarui kredensial Telnet atau jalankan Uji Koneksi.`;
+  }
+
+  /** True when unattended Telnet logins must not be attempted for this OLT. */
+  async isTelnetPaused(oltId: number): Promise<boolean> {
+    const row = await this.oltRepo.getRowById(oltId);
+    return row !== null && this.isTelnetRejected(row);
+  }
+
   async testConnection(oltId: number): Promise<ConnectionTestResult> {
     const row = await this.oltRepo.getRowById(oltId);
     if (!row) {
       throw new Error('OLT tidak ditemukan');
     }
     const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
-    return this.queue.enqueue(oltId, 'HIGH', () => driver.testConnection());
+    const startedAt = new Date();
+    const commands: string[] = [];
+    const result = await this.queue.enqueue(oltId, 'HIGH', () =>
+      traceCommands(commands, () => driver.testConnection())
+    );
+    if (result.telnetOk) this.rejectedTelnetCreds.delete(oltId);
+    await this.logActivity({
+      oltId,
+      syncType: 'connection_test',
+      protocolUsed: row.syncMode,
+      failed: !result.ok,
+      message: result.details.join(' '),
+      commands,
+      startedAt
+    });
+    return result;
   }
 
+  /** Logs one finished activity on an OLT together with the commands it sent. */
+  async logActivity(entry: {
+    oltId: number;
+    syncType: SyncType;
+    protocolUsed: string;
+    failed?: boolean;
+    onuCount?: number;
+    message: string;
+    commands: string[];
+    startedAt: Date;
+  }): Promise<void> {
+    const { failed, commands, startedAt, ...values } = entry;
+    const finishedAt = new Date();
+    await this.db.insert(syncLogs).values({
+      ...values,
+      status: failed ? 'failed' : 'success',
+      commands: joinCommands(commands),
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      startedAt,
+      finishedAt
+    });
+  }
+
+  /**
+   * Scheduled sync: a light status sync, or a full one (inventory + optical) once per
+   * `fullIntervalMs`. Each OLT has its own phase so full syncs do not bunch up across OLTs.
+   */
+  async syncOltScheduled(
+    oltId: number,
+    fullIntervalMs: number,
+    nowMs = Date.now()
+  ): Promise<OltSyncTriggerResult> {
+    let lastFullMs = this.lastFullSyncMs.get(oltId);
+    if (lastFullMs === undefined) {
+      const [last] = await this.db
+        .select({ finishedAt: syncLogs.finishedAt })
+        .from(syncLogs)
+        .where(
+          and(
+            eq(syncLogs.oltId, oltId),
+            eq(syncLogs.syncType, 'full'),
+            inArray(syncLogs.status, ['success', 'partial'])
+          )
+        )
+        .orderBy(desc(syncLogs.startedAt))
+        .limit(1);
+      lastFullMs = last?.finishedAt?.getTime();
+      if (lastFullMs !== undefined) this.lastFullSyncMs.set(oltId, lastFullMs);
+    }
+
+    const phaseMs = ((oltId * 0.618034) % 1) * fullIntervalMs;
+    const slot = (ms: number) => Math.floor((ms + phaseMs) / fullIntervalMs);
+    const fullDue = lastFullMs === undefined || slot(nowMs) > slot(lastFullMs);
+    // After a failed full sync take one status sync first, so status keeps updating meanwhile.
+    const retryLater = lastFullMs !== undefined && this.failedFullSyncs.delete(oltId);
+    return fullDue && !retryLater ? this.syncOltInventory(oltId) : this.runSync(oltId, 'status');
+  }
+
+  /** Full sync: inventory, status and optical levels of every ONU. */
   async syncOltInventory(oltId: number): Promise<OltSyncTriggerResult> {
-    if (this.activeFullSyncs.has(oltId)) {
+    return this.runSync(oltId, 'full');
+  }
+
+  /** Reads status only; optical just for ONUs that came back online since the previous sync. */
+  private async fetchKnownStatus(
+    oltId: number,
+    driver: Required<Pick<OltDriver, 'fetchStatus'>>
+  ): Promise<DriverSyncResult> {
+    const known = await this.db
+      .select({ onuKey: onus.onuKey, status: onus.status })
+      .from(onus)
+      .where(eq(onus.oltId, oltId));
+    const previousStatus = new Map(known.map((r) => [r.onuKey, r.status]));
+    const result = await driver.fetchStatus((onuKey) => {
+      const previous = previousStatus.get(onuKey);
+      return previous !== undefined && previous !== 'ONLINE';
+    });
+    // New ONUs have no name or serial here; the next full sync adds them.
+    return { ...result, onus: result.onus.filter((o) => previousStatus.has(o.onuKey)) };
+  }
+
+  private async runSync(
+    oltId: number,
+    requestedType: 'full' | 'status'
+  ): Promise<OltSyncTriggerResult> {
+    if (this.activeSyncs.has(oltId)) {
       return {
         ok: true,
         onuCount: 0,
@@ -52,23 +233,36 @@ export class SyncService {
       throw new Error('OLT tidak ditemukan');
     }
 
-    this.activeFullSyncs.add(oltId);
+    this.activeSyncs.add(oltId);
     const startedAt = new Date();
-    const [logRow] = await this.db
-      .insert(syncLogs)
-      .values({
-        oltId,
-        syncType: 'full',
-        protocolUsed: row.syncMode,
-        status: 'running',
-        onuCount: 0,
-        startedAt
-      })
-      .returning({ id: syncLogs.id });
+    let syncType = requestedType;
+    let logRow: { id: number } | undefined;
+    const commands: string[] = [];
 
     try {
       const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
-      const execSync = () => driver.fetchInventory();
+      const { fetchStatus } = driver;
+      const usesSnmp = row.syncMode === 'hybrid' || row.syncMode === 'snmp_only';
+      if (!fetchStatus || !usesSnmp) syncType = 'full';
+
+      [logRow] = await this.db
+        .insert(syncLogs)
+        .values({
+          oltId,
+          syncType,
+          protocolUsed: row.syncMode,
+          status: 'running',
+          onuCount: 0,
+          startedAt
+        })
+        .returning({ id: syncLogs.id });
+
+      const execSync = () =>
+        traceCommands(commands, () =>
+          syncType === 'status' && fetchStatus
+            ? this.fetchKnownStatus(oltId, { fetchStatus: fetchStatus.bind(driver) })
+            : driver.fetchInventory()
+        );
       const result =
         row.syncMode === 'telnet_only'
           ? await this.queue.enqueue(oltId, 'LOW', execSync)
@@ -82,17 +276,23 @@ export class SyncService {
           !w.startsWith('Optical power scan warning:')
       );
       const removedCount = await this.upsertOnus(oltId, result.onus, now, {
-        pruneMissing: result.onus.length > 0 && !hasIncompleteInventoryWarning
+        pruneMissing: syncType === 'full' && result.onus.length > 0 && !hasIncompleteInventoryWarning
       });
 
+      if (syncType === 'full') {
+        this.lastFullSyncMs.set(oltId, now.getTime());
+        this.failedFullSyncs.delete(oltId);
+      }
+
       const durationMs = Date.now() - startedAt.getTime();
+      const label = syncType === 'full' ? 'Sinkronisasi' : 'Sinkronisasi status';
       const status = result.warnings.length > 0 ? 'partial' : 'success';
       const cleanupNote =
         removedCount > 0 ? `, ${removedCount} ONU terhapus di OLT dibersihkan` : '';
       const message =
         result.warnings.length > 0
-          ? `Sinkronisasi selesai (${result.onus.length} ONU${cleanupNote}) dengan catatan: ${result.warnings.join('; ')}`
-          : `Sinkronisasi selesai (${result.onus.length} ONU${cleanupNote}).`;
+          ? `${label} selesai (${result.onus.length} ONU${cleanupNote}) dengan catatan: ${result.warnings.join('; ')}`
+          : `${label} selesai (${result.onus.length} ONU${cleanupNote}).`;
 
       await this.db
         .update(olts)
@@ -113,6 +313,7 @@ export class SyncService {
             onuCount: result.onus.length,
             durationMs,
             message,
+            commands: joinCommands(commands),
             finishedAt: now
           })
           .where(eq(syncLogs.id, logRow.id));
@@ -126,9 +327,10 @@ export class SyncService {
         message
       };
     } catch (err) {
+      if (syncType === 'full') this.failedFullSyncs.add(oltId);
       const finishedAt = new Date();
       const durationMs = finishedAt.getTime() - startedAt.getTime();
-      const errorMsg = (err as Error).message;
+      const errorMsg = this.noteTelnetError(row, err);
 
       await this.db
         .update(olts)
@@ -147,6 +349,7 @@ export class SyncService {
             status: 'failed',
             durationMs,
             message: errorMsg,
+            commands: joinCommands(commands),
             finishedAt
           })
           .where(eq(syncLogs.id, logRow.id));
@@ -160,7 +363,7 @@ export class SyncService {
         message: errorMsg
       };
     } finally {
-      this.activeFullSyncs.delete(oltId);
+      this.activeSyncs.delete(oltId);
     }
   }
 
@@ -197,7 +400,8 @@ export class SyncService {
         });
       }
     }
-    const dedupedItems = Array.from(dedupedMap.values());
+    const dedupedItems = Array.from(dedupedMap.values(), withoutLiveDataIfDown);
+    for (const item of dedupedItems) dedupedMap.set(item.onuKey, item);
 
     const existingRows = await this.db
       .select({
@@ -210,7 +414,11 @@ export class SyncService {
       .where(eq(onus.oltId, oltId));
 
     const existingMap = new Map(existingRows.map((r) => [r.onuKey, r]));
-    const latestSamples = await this.historyService.getLatestOpticalSamplesByOlt(oltId);
+    // Scans a month of history, so skip it when this sync carries no optical readings.
+    const latestSamples: Awaited<ReturnType<HistoryService['getLatestOpticalSamplesByOlt']>> =
+      dedupedItems.some((item) => item.rxPowerDbm !== null)
+        ? await this.historyService.getLatestOpticalSamplesByOlt(oltId)
+        : new Map();
     const samplesToInsert: OpticalSampleInsert[] = [];
     const eventsToInsert: StatusEventInsert[] = [];
 
@@ -251,10 +459,11 @@ export class SyncService {
             description: sql`CASE WHEN excluded.description <> '' THEN excluded.description ELSE ${onus.description} END`,
             serialNumber: sql`CASE WHEN excluded.serial_number <> '' THEN excluded.serial_number ELSE ${onus.serialNumber} END`,
             rawSnHex: sql`COALESCE(excluded.raw_sn_hex, ${onus.rawSnHex})`,
-            rxPowerDbm: sql`COALESCE(excluded.rx_power_dbm, ${onus.rxPowerDbm})`,
-            txPowerDbm: sql`COALESCE(excluded.tx_power_dbm, ${onus.txPowerDbm})`,
-            oltRxPowerDbm: sql`COALESCE(excluded.olt_rx_power_dbm, ${onus.oltRxPowerDbm})`,
+            rxPowerDbm: sql`CASE WHEN excluded.status = 'ONLINE' THEN COALESCE(excluded.rx_power_dbm, ${onus.rxPowerDbm}) END`,
+            txPowerDbm: sql`CASE WHEN excluded.status = 'ONLINE' THEN COALESCE(excluded.tx_power_dbm, ${onus.txPowerDbm}) END`,
+            oltRxPowerDbm: sql`CASE WHEN excluded.status = 'ONLINE' THEN COALESCE(excluded.olt_rx_power_dbm, ${onus.oltRxPowerDbm}) END`,
             remoteIp: sql`CASE
+              WHEN excluded.status <> 'ONLINE' THEN NULL
               WHEN excluded.remote_ip IS NOT NULL THEN excluded.remote_ip
               WHEN ${onus.serialNumber} <> '' AND excluded.serial_number <> '' AND UPPER(REPLACE(excluded.serial_number, '-', '')) <> UPPER(REPLACE(${onus.serialNumber}, '-', '')) THEN NULL
               ELSE ${onus.remoteIp}
@@ -262,9 +471,14 @@ export class SyncService {
             wanInterfacesJson: sql`CASE
               WHEN jsonb_array_length(excluded.wan_interfaces_json) > 0 THEN excluded.wan_interfaces_json
               WHEN ${onus.serialNumber} <> '' AND excluded.serial_number <> '' AND UPPER(REPLACE(excluded.serial_number, '-', '')) <> UPPER(REPLACE(${onus.serialNumber}, '-', '')) THEN '[]'::jsonb
+              WHEN excluded.status <> 'ONLINE' THEN (
+                SELECT COALESCE(jsonb_agg(wan || ${JSON.stringify(DISCONNECTED_WAN)}::jsonb ORDER BY ord), '[]'::jsonb)
+                FROM jsonb_array_elements(${onus.wanInterfacesJson}) WITH ORDINALITY AS t(wan, ord)
+              )
               ELSE ${onus.wanInterfacesJson}
             END`,
             wanIpUpdatedAt: sql`CASE
+              WHEN excluded.status <> 'ONLINE' THEN NULL
               WHEN excluded.wan_ip_updated_at IS NOT NULL THEN excluded.wan_ip_updated_at
               WHEN ${onus.serialNumber} <> '' AND excluded.serial_number <> '' AND UPPER(REPLACE(excluded.serial_number, '-', '')) <> UPPER(REPLACE(${onus.serialNumber}, '-', '')) THEN NULL
               ELSE ${onus.wanIpUpdatedAt}
@@ -344,7 +558,7 @@ export class SyncService {
 
   async runWanIpBatch(oltId: number, batchSize = 10): Promise<number> {
     const row = await this.oltRepo.getRowById(oltId);
-    if (!row || !row.enabled || !row.enableBgWanIp || row.syncMode === 'snmp_only') {
+    if (!row || !row.enabled || !row.enableBgWanIp || row.syncMode === 'snmp_only' || this.isTelnetRejected(row)) {
       return 0;
     }
 
@@ -355,10 +569,17 @@ export class SyncService {
         and(
           eq(onus.oltId, oltId),
           eq(onus.status, 'ONLINE'),
-          or(isNull(onus.remoteIp), isNull(onus.wanIpUpdatedAt))
+          or(
+            isNull(onus.wanIpUpdatedAt),
+            // Bridge-mode ONUs never have an IP; asking every tick only costs OLT logins.
+            and(
+              isNull(onus.remoteIp),
+              lt(onus.wanIpUpdatedAt, new Date(Date.now() - NO_IP_RECHECK_MS))
+            )
+          )
         )
       )
-      .orderBy(asc(onus.wanIpUpdatedAt), asc(onus.id))
+      .orderBy(sql`${onus.wanIpUpdatedAt} ASC NULLS FIRST`, asc(onus.id))
       .limit(batchSize);
 
     if (candidates.length === 0) return 0;
@@ -366,17 +587,19 @@ export class SyncService {
     const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
     const startedAt = new Date();
     let updatedCount = 0;
+    const commands: string[] = [];
 
     try {
       // Run small batch inside ONE serialized Telnet session so OLT VTY slots are not churned per ONU.
       const resultMap = await this.queue.enqueue(oltId, 'LOW', () =>
-        driver.fetchWanIpBatch(candidates.map((c) => c.onuKey))
+        traceCommands(commands, () => driver.fetchWanIpBatch(candidates.map((c) => c.onuKey)))
       );
 
       for (const candidate of candidates) {
         const wan = resultMap.get(candidate.onuKey);
         if (!wan) continue;
         const now = new Date();
+        // The ONU may have gone down (concurrent full sync) while this batch was running.
         await this.db
           .update(onus)
           .set({
@@ -386,37 +609,89 @@ export class SyncService {
             wanIpUpdatedAt: now,
             updatedAt: now
           })
-          .where(eq(onus.id, candidate.id));
+          .where(and(eq(onus.id, candidate.id), eq(onus.status, 'ONLINE')));
         updatedCount += 1;
       }
 
-      await this.db.insert(syncLogs).values({
+      await this.logActivity({
         oltId,
         syncType: 'wan_ip_batch',
         protocolUsed: row.syncMode === 'mock' ? 'mock' : 'telnet',
-        status: 'success',
         onuCount: updatedCount,
-        durationMs: Date.now() - startedAt.getTime(),
-        message: `Enrichment WAN IP selesai (${updatedCount} ONU ONLINE).`,
-        startedAt,
-        finishedAt: new Date()
+        message: `IP remote dibaca untuk ${updatedCount} ONU online.`,
+        commands,
+        startedAt
       });
 
       return updatedCount;
     } catch (err) {
-      await this.db.insert(syncLogs).values({
+      await this.logActivity({
         oltId,
         syncType: 'wan_ip_batch',
         protocolUsed: row.syncMode === 'mock' ? 'mock' : 'telnet',
-        status: 'failed',
+        failed: true,
         onuCount: updatedCount,
-        durationMs: Date.now() - startedAt.getTime(),
-        message: (err as Error).message,
-        startedAt,
-        finishedAt: new Date()
+        message: this.noteTelnetError(row, err),
+        commands,
+        startedAt
       });
       return updatedCount;
     }
+  }
+
+  /** Restarts one customer modem. Never retried: a second attempt could cut the customer off twice. */
+  async restartOnu(onuId: number, confirmedKey: string): Promise<void> {
+    const [row] = await this.db
+      .select({ onu: onus, olt: olts })
+      .from(onus)
+      .innerJoin(olts, eq(onus.oltId, olts.id))
+      .where(eq(onus.id, onuId))
+      .limit(1);
+    if (!row) throw new RestartRefusedError('ONU tidak ditemukan', 404);
+
+    const { onu, olt } = row;
+    if (onu.onuKey !== confirmedKey) {
+      throw new RestartRefusedError('Data ONU sudah berubah. Muat ulang halaman lalu coba lagi.');
+    }
+    if (olt.syncMode === 'snmp_only') {
+      throw new RestartRefusedError('Restart modem memerlukan Telnet, sedangkan OLT ini memakai mode SNMP saja');
+    }
+    if (onu.status !== 'ONLINE') {
+      throw new RestartRefusedError('Modem sedang tidak online, jadi tidak bisa di-restart dari OLT');
+    }
+    const driver = this.driverFactory(this.oltRepo.toDriverConfig(olt));
+    if (!driver.restartOnu) throw new RestartRefusedError('OLT ini belum mendukung restart modem');
+
+    const waitMs = (this.lastRestartMs.get(onuId) ?? 0) + RESTART_COOLDOWN_MS - Date.now();
+    if (waitMs > 0) {
+      throw new RestartRefusedError(
+        `Modem ini baru saja di-restart. Tunggu ${Math.ceil(waitMs / 1000)} detik lagi.`
+      );
+    }
+    this.lastRestartMs.set(onuId, Date.now());
+
+    const startedAt = new Date();
+    const target = `${onu.onuKey} ${onu.name} (${onu.serialNumber})`;
+    let failure: string | null = null;
+    const commands: string[] = [];
+    try {
+      await this.queue.enqueue(olt.id, 'HIGH', () =>
+        traceCommands(commands, () => driver.restartOnu!(onu.onuKey, onu.serialNumber))
+      );
+    } catch (err) {
+      failure = this.noteTelnetError(olt, err);
+    }
+    await this.logActivity({
+      oltId: olt.id,
+      syncType: 'onu_restart',
+      protocolUsed: olt.syncMode === 'mock' ? 'mock' : 'telnet',
+      failed: failure !== null,
+      onuCount: 1,
+      message: failure ? `${target}: ${failure}` : target,
+      commands,
+      startedAt
+    });
+    if (failure) throw new Error(failure);
   }
 
   async refreshSingleOnu(onuId: number): Promise<OnuRecord> {
@@ -438,21 +713,41 @@ export class SyncService {
     const driver = this.driverFactory(this.oltRepo.toDriverConfig(olt));
     const startedAt = new Date();
 
-    const single = await this.queue.enqueue(olt.id, 'HIGH', () =>
-      driver.fetchSingleOnu(onu.onuKey)
-    );
+    this.lastLiveRefreshMs.set(olt.id, Date.now());
+    const commands: string[] = [];
+    const single = await this.queue
+      .enqueue(olt.id, 'HIGH', () => traceCommands(commands, () => driver.fetchSingleOnu(onu.onuKey)))
+      .catch(async (err: unknown) => {
+        await this.logActivity({
+          oltId: olt.id,
+          syncType: 'single_onu',
+          protocolUsed: olt.syncMode,
+          failed: true,
+          onuCount: 1,
+          message: `${onu.onuKey} ${onu.name}: ${(err as Error).message}`,
+          commands,
+          startedAt
+        });
+        throw err;
+      });
 
     const now = new Date();
     const patch = single.onu;
     const nextStatus = (patch.status ?? onu.status) as OnuStatus;
-    const nextRx = patch.rxPowerDbm !== undefined ? patch.rxPowerDbm : onu.rxPowerDbm;
-    const nextTx = patch.txPowerDbm !== undefined ? patch.txPowerDbm : onu.txPowerDbm;
-    const nextOltRx = patch.oltRxPowerDbm !== undefined ? patch.oltRxPowerDbm : onu.oltRxPowerDbm;
-    const nextRemoteIp = patch.remoteIp !== undefined ? patch.remoteIp : onu.remoteIp;
-    const nextWans =
+    const isOnline = nextStatus === 'ONLINE';
+    const nextRx = !isOnline ? null : patch.rxPowerDbm !== undefined ? patch.rxPowerDbm : onu.rxPowerDbm;
+    const nextTx = !isOnline ? null : patch.txPowerDbm !== undefined ? patch.txPowerDbm : onu.txPowerDbm;
+    const nextOltRx = !isOnline ? null : patch.oltRxPowerDbm !== undefined ? patch.oltRxPowerDbm : onu.oltRxPowerDbm;
+    const nextRemoteIp = !isOnline
+      ? null
+      : patch.remoteIp !== undefined
+        ? patch.remoteIp
+        : onu.remoteIp;
+    const knownWans =
       patch.wanInterfaces && patch.wanInterfaces.length > 0
         ? patch.wanInterfaces
         : onu.wanInterfacesJson;
+    const nextWans = isOnline ? knownWans : disconnectWans(knownWans);
 
     const [updated] = await this.db
       .update(onus)
@@ -470,7 +765,7 @@ export class SyncService {
         rawStatus: patch.rawStatus ?? onu.rawStatus,
         lastDownCause:
           patch.lastDownCause !== undefined ? patch.lastDownCause : onu.lastDownCause,
-        wanIpUpdatedAt: nextRemoteIp ? now : onu.wanIpUpdatedAt,
+        wanIpUpdatedAt: !isOnline ? null : nextRemoteIp ? now : onu.wanIpUpdatedAt,
         lastSeenAt: nextStatus === 'ONLINE' ? now : onu.lastSeenAt,
         updatedAt: now
       })
@@ -502,16 +797,14 @@ export class SyncService {
       });
     }
 
-    await this.db.insert(syncLogs).values({
+    await this.logActivity({
       oltId: olt.id,
       syncType: 'single_onu',
       protocolUsed: single.protocolUsed,
-      status: 'success',
       onuCount: 1,
-      durationMs: Date.now() - startedAt.getTime(),
-      message: `Live refresh ONU ${onu.onuKey} (${nextStatus}).`,
-      startedAt,
-      finishedAt: now
+      message: `${onu.onuKey} ${patch.name ?? onu.name}: ${nextStatus}`,
+      commands,
+      startedAt
     });
 
     const finalRow = updated ?? onu;

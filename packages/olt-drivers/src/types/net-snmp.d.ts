@@ -14,12 +14,14 @@ declare module 'net-snmp' {
 
   export interface Session {
     get(oids: string[], callback: (error: Error | null, varbinds: Varbind[]) => void): void;
+    getNext(oids: string[], callback: (error: Error | null, varbinds: Varbind[]) => void): void;
     subtree(
       oid: string,
       maxRepetitions: number,
       feedCallback: (varbinds: Varbind[]) => void,
       doneCallback: (error: Error | null) => void
     ): void;
+    on(event: 'error', listener: (error: Error) => void): void;
     close(): void;
   }
 

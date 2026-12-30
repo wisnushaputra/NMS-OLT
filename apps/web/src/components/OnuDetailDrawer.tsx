@@ -1,485 +1,194 @@
 import { extractEffectivePppoeUsername, type OnuRecord } from '@nms-olt/shared';
-import { useEffect, useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { buildOntWebUrl, buildOnuSummaryText, copyTextToClipboard } from '../utils/clipboard';
 import { OnuHistorySection } from './OnuHistorySection';
+import { canRestart, restartHint } from './RestartOnuDialog';
 import { OpticalBadge } from './OpticalBadge';
 import { StatusBadge } from './StatusBadge';
-import type { ToastInput } from './ToastViewport';
+import { CopyButton, Drawer, formatDateTime, STATUS_HINT, timeAgo } from './ui';
 
 interface OnuDetailDrawerProps {
-  onu: OnuRecord | null;
+  onu: OnuRecord;
   onClose: () => void;
   onRefreshLive: (onuId: number) => Promise<void>;
+  onRestart: (onu: OnuRecord) => void;
   refreshing: boolean;
   refreshError: string | null;
-  onNotify: (toast: ToastInput) => void;
 }
 
-function formatDateTime(iso: string | null): string {
-  if (!iso) return 'Belum tercatat';
-  return new Date(iso).toLocaleString('id-ID', {
-    dateStyle: 'medium',
-    timeStyle: 'medium'
-  });
+function Row({ label, copy, children }: { label: string; copy?: string | null; children: ReactNode }) {
+  return (
+    <div className="flex items-center gap-3 min-h-[42px] py-1.5">
+      <dt className="w-[132px] shrink-0 text-[13px] muted">{label}</dt>
+      <dd className="flex-1 min-w-0 text-sm break-words">{children}</dd>
+      {copy && <CopyButton value={copy} label={label} />}
+    </div>
+  );
 }
+
+const dbm = (value: number | null) => (value !== null ? `${value.toFixed(2)} dBm` : '-');
+const time = (iso: string | null) => (iso ? formatDateTime(iso) : 'Belum tercatat');
 
 export function OnuDetailDrawer({
   onu,
   onClose,
   onRefreshLive,
+  onRestart,
   refreshing,
-  refreshError,
-  onNotify
+  refreshError
 }: OnuDetailDrawerProps) {
-  const [copiedField, setCopiedField] = useState<string | null>(null);
-  const [showPppoePassword, setShowPppoePassword] = useState(false);
-
-  useEffect(() => {
-    setShowPppoePassword(false);
-  }, [onu?.id]);
-
-  useEffect(() => {
-    if (!onu) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onu, onClose]);
-
-  if (!onu) return null;
+  const [showPassword, setShowPassword] = useState(false);
+  const [summaryState, setSummaryState] = useState('Salin ringkasan');
 
   const primaryWan =
     onu.wanInterfaces.find((w) => w.mode.toLowerCase().includes('pppoe') || Boolean(w.username)) ??
     onu.wanInterfaces[0];
-  const pppoeUsername = extractEffectivePppoeUsername(onu.wanInterfaces, onu.description);
-  const pppoePassword = primaryWan?.password ?? null;
-  const ontWebUrl = buildOntWebUrl(onu.remoteIp);
+  const username = extractEffectivePppoeUsername(onu.wanInterfaces, onu.description);
+  const password = primaryWan?.password ?? null;
+  const webUrl = buildOntWebUrl(onu.remoteIp);
 
-  const copyValue = async (
-    field: string,
-    label: string,
-    value: string | null,
-    sensitive = false
-  ) => {
-    if (!value) return;
-    const ok = await copyTextToClipboard(value);
-    if (ok) {
-      setCopiedField(field);
-      window.setTimeout(() => setCopiedField(null), 1500);
-      onNotify({
-        tone: 'success',
-        title: `${label} disalin`,
-        detail: sensitive ? 'Tersalin ke clipboard' : value
-      });
-    } else {
-      onNotify({
-        tone: 'error',
-        title: `Gagal menyalin ${label}`,
-        detail: 'Browser memblokir akses clipboard'
-      });
-    }
-  };
-
-  const handleCopySummary = async () => {
-    const ok = await copyTextToClipboard(buildOnuSummaryText(onu, pppoeUsername));
-    if (ok) {
-      setCopiedField('summary');
-      window.setTimeout(() => setCopiedField(null), 1500);
-      onNotify({
-        tone: 'success',
-        title: 'Ringkasan ONU disalin',
-        detail: `${onu.onuKey} | ${onu.name || onu.oltName}`
-      });
-    } else {
-      onNotify({
-        tone: 'error',
-        title: 'Gagal menyalin ringkasan ONU',
-        detail: 'Browser memblokir akses clipboard'
-      });
-    }
+  const copySummary = async () => {
+    const ok = await copyTextToClipboard(buildOnuSummaryText(onu, username));
+    setSummaryState(ok ? 'Ringkasan tersalin' : 'Gagal menyalin');
+    window.setTimeout(() => setSummaryState('Salin ringkasan'), 1500);
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end"
-      style={{ backgroundColor: 'rgba(15, 23, 42, 0.55)' }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <Drawer
+      title={onu.name || onu.onuKey}
+      onClose={onClose}
+      header={
+        <p className="text-sm muted">
+          <span className="font-mono-telemetry">{onu.onuKey}</span> di {onu.oltName}
+          {onu.oltSyncMode === 'mock' && ' (simulator)'}
+        </p>
+      }
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="onu-drawer-title"
-        className="w-full max-w-xl h-full overflow-y-auto border-l shadow-xl flex flex-col"
-        style={{
-          backgroundColor: 'var(--bg-surface)',
-          borderColor: 'var(--border-subtle)',
-          color: 'var(--text-primary)'
-        }}
-      >
-        <div
-          className="px-5 py-4 border-b flex items-start justify-between gap-4 sticky top-0 z-10"
-          style={{
-            backgroundColor: 'var(--bg-surface)',
-            borderColor: 'var(--border-subtle)'
-          }}
-        >
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <span
-                className="text-xs font-semibold px-2 py-0.5 rounded border uppercase"
-                style={{
-                  borderColor: 'var(--border-subtle)',
-                  backgroundColor: 'var(--bg-subtle)',
-                  color: 'var(--text-secondary)'
-                }}
-              >
-                {onu.oltBrand.toUpperCase()}
-              </span>
-              <span className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                {onu.oltName}
-              </span>
-              {onu.oltSyncMode === 'mock' && (
-                <span
-                  className="text-xs font-semibold px-1.5 py-0.5 rounded border"
-                  style={{
-                    backgroundColor: 'var(--badge-warn-bg)',
-                    color: 'var(--badge-warn-fg)',
-                    borderColor: 'var(--badge-warn-border)'
-                  }}
-                >
-                  SIMULATOR
-                </span>
-              )}
-            </div>
-            <h2 id="onu-drawer-title" className="text-lg font-bold mt-1">
-              {onu.name || onu.onuKey}
-            </h2>
-            <p className="text-xs font-mono-telemetry mt-0.5" style={{ color: 'var(--text-secondary)' }}>
-              ID ONU: {onu.onuKey}
-            </p>
-          </div>
-
+      <div className="space-y-3">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+          <StatusBadge status={onu.status} />
+          {onu.rxPowerDbm !== null && <OpticalBadge rxPowerDbm={onu.rxPowerDbm} health={onu.opticalHealth} />}
+        </div>
+        {onu.status !== 'ONLINE' && (
+          <p className="text-sm muted">
+            {STATUS_HINT[onu.status]}.
+            {onu.lastSeenAt && ` Terakhir online ${timeAgo(onu.lastSeenAt)}.`}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-2.5">
           <button
             type="button"
-            onClick={onClose}
-            aria-label="Tutup panel detail ONU"
-            className="min-h-[44px] min-w-[44px] px-3 rounded-md border text-sm font-medium"
-            style={{
-              borderColor: 'var(--border-strong)',
-              color: 'var(--text-primary)',
-              backgroundColor: 'var(--bg-page)'
-            }}
+            className="btn btn-primary"
+            disabled={refreshing}
+            onClick={() => void onRefreshLive(onu.id)}
           >
-            Tutup
+            {refreshing ? 'Mengecek ke OLT...' : 'Cek Live'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!canRestart(onu)}
+            title={restartHint(onu)}
+            onClick={() => onRestart(onu)}
+          >
+            Restart modem
+          </button>
+          {webUrl && (
+            <a href={webUrl} target="_blank" rel="noopener noreferrer" className="btn">
+              Buka web modem
+            </a>
+          )}
+          <button type="button" className="btn" onClick={() => void copySummary()}>
+            {summaryState}
           </button>
         </div>
-
-        <div className="p-5 space-y-5 flex-1">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 flex-wrap">
-              <StatusBadge status={onu.status} />
-              <OpticalBadge rxPowerDbm={onu.rxPowerDbm} health={onu.opticalHealth} />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handleCopySummary()}
-                className="min-h-[44px] px-3.5 py-2 rounded-md text-xs font-semibold border transition-colors"
-                style={{
-                  backgroundColor: 'var(--bg-page)',
-                  color: 'var(--text-primary)',
-                  borderColor: 'var(--border-strong)'
-                }}
-              >
-                {copiedField === 'summary' ? 'Ringkasan Tersalin' : 'Salin Ringkasan'}
-              </button>
-
-              <button
-                type="button"
-                disabled={refreshing}
-                onClick={() => void onRefreshLive(onu.id)}
-                className="min-h-[44px] px-4 py-2 rounded-md text-sm font-semibold border transition-colors disabled:opacity-60"
-                style={{
-                  backgroundColor: 'var(--accent)',
-                  color: 'var(--accent-text-on)',
-                  borderColor: 'var(--accent)'
-                }}
-              >
-                {refreshing ? 'Mengambil data live...' : 'Cek Live ke OLT'}
-              </button>
-            </div>
+        {refreshError && (
+          <div role="alert" className="notice notice-crit">
+            Cek Live gagal: {refreshError}
           </div>
-
-          {refreshError && (
-            <div
-              role="alert"
-              className="p-3 rounded-md border text-sm"
-              style={{
-                backgroundColor: 'var(--badge-crit-bg)',
-                color: 'var(--badge-crit-fg)',
-                borderColor: 'var(--badge-crit-border)'
-              }}
-            >
-              Gagal refresh live: {refreshError}
-            </div>
-          )}
-
-          <section
-            className="rounded-md border divide-y"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <div className="p-3.5 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  ID ONU
-                </div>
-                <div className="font-mono-telemetry text-sm font-semibold">{onu.onuKey}</div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void copyValue('onuKey', 'ID ONU', onu.onuKey)}
-                className="min-h-[36px] px-2.5 py-1 rounded border text-xs font-medium"
-                style={{ borderColor: 'var(--border-strong)' }}
-              >
-                {copiedField === 'onuKey' ? 'Tersalin' : 'Salin'}
-              </button>
-            </div>
-
-            <div className="p-3.5">
-              <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Nama Customer
-              </div>
-              <div className="text-sm font-medium mt-0.5">{onu.name || '--'}</div>
-            </div>
-
-            <div className="p-3.5">
-              <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                Deskripsi
-              </div>
-              <div className="text-sm mt-0.5">{onu.description || '--'}</div>
-            </div>
-
-            <div className="p-3.5 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  SN Modem
-                </div>
-                <div className="font-mono-telemetry text-sm font-semibold">
-                  {onu.serialNumber || '--'}
-                </div>
-                {onu.rawSnHex && (
-                  <div
-                    className="font-mono-telemetry text-xs mt-0.5"
-                    style={{ color: 'var(--text-secondary)' }}
-                  >
-                    Hex: {onu.rawSnHex}
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                disabled={!onu.serialNumber}
-                onClick={() => void copyValue('sn', 'SN Modem', onu.serialNumber)}
-                className="min-h-[36px] px-2.5 py-1 rounded border text-xs font-medium disabled:opacity-50"
-                style={{ borderColor: 'var(--border-strong)' }}
-              >
-                {copiedField === 'sn' ? 'Tersalin' : 'Salin'}
-              </button>
-            </div>
-
-            <div className="p-3.5 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  IP Remote ONU
-                </div>
-                <div className="font-mono-telemetry text-sm font-semibold">
-                  {onu.remoteIp || 'Belum terbaca / tidak aktif'}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                {ontWebUrl && (
-                  <a
-                    href={ontWebUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[36px] inline-flex items-center px-2.5 py-1 rounded border text-xs font-medium"
-                    style={{
-                      borderColor: 'var(--border-strong)',
-                      color: 'var(--accent-link)'
-                    }}
-                  >
-                    Buka Web ONT
-                  </a>
-                )}
-                <button
-                  type="button"
-                  disabled={!onu.remoteIp}
-                  onClick={() => void copyValue('ip', 'IP Remote', onu.remoteIp)}
-                  className="min-h-[36px] px-2.5 py-1 rounded border text-xs font-medium disabled:opacity-50"
-                  style={{ borderColor: 'var(--border-strong)' }}
-                >
-                  {copiedField === 'ip' ? 'Tersalin' : 'Salin'}
-                </button>
-              </div>
-            </div>
-
-            <div className="p-3.5 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Username PPPoE
-                </div>
-                <div className="font-mono-telemetry text-sm font-semibold break-all">
-                  {pppoeUsername || '--'}
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={!pppoeUsername}
-                onClick={() => void copyValue('pppoeUser', 'Username PPPoE', pppoeUsername)}
-                className="min-h-[36px] px-2.5 py-1 rounded border text-xs font-medium disabled:opacity-50 shrink-0"
-                style={{ borderColor: 'var(--border-strong)' }}
-              >
-                {copiedField === 'pppoeUser' ? 'Tersalin' : 'Salin'}
-              </button>
-            </div>
-
-            <div className="p-3.5 flex items-center justify-between gap-3">
-              <div className="min-w-0">
-                <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                  Password PPPoE
-                </div>
-                <div className="font-mono-telemetry text-sm font-semibold break-all">
-                  {pppoePassword
-                    ? showPppoePassword
-                      ? pppoePassword
-                      : '••••••••'
-                    : '--'}
-                </div>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  disabled={!pppoePassword}
-                  aria-pressed={showPppoePassword}
-                  onClick={() => setShowPppoePassword((v) => !v)}
-                  className="min-h-[36px] px-2.5 py-1 rounded border text-xs font-medium disabled:opacity-50"
-                  style={{ borderColor: 'var(--border-strong)' }}
-                >
-                  {showPppoePassword ? 'Sembunyikan' : 'Tampilkan'}
-                </button>
-                <button
-                  type="button"
-                  disabled={!pppoePassword}
-                  onClick={() => void copyValue('pppoePass', 'Password PPPoE', pppoePassword, true)}
-                  className="min-h-[36px] px-2.5 py-1 rounded border text-xs font-medium disabled:opacity-50"
-                  style={{ borderColor: 'var(--border-strong)' }}
-                >
-                  {copiedField === 'pppoePass' ? 'Tersalin' : 'Salin'}
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <section
-            className="rounded-md border p-3.5 space-y-2"
-            style={{ borderColor: 'var(--border-subtle)' }}
-          >
-            <h3 className="text-sm font-semibold">Telemetri Optik & Status OLT</h3>
-            <div className="grid grid-cols-2 gap-3 text-sm">
-              <div>
-                <span className="text-xs block" style={{ color: 'var(--text-secondary)' }}>
-                  ONT Rx Power
-                </span>
-                <span className="font-mono-telemetry font-semibold">
-                  {onu.rxPowerDbm !== null ? `${onu.rxPowerDbm.toFixed(2)} dBm` : '--'}
-                </span>
-              </div>
-              <div>
-                <span className="text-xs block" style={{ color: 'var(--text-secondary)' }}>
-                  ONT Tx Power
-                </span>
-                <span className="font-mono-telemetry font-semibold">
-                  {onu.txPowerDbm !== null ? `${onu.txPowerDbm.toFixed(2)} dBm` : '--'}
-                </span>
-              </div>
-              <div>
-                <span className="text-xs block" style={{ color: 'var(--text-secondary)' }}>
-                  OLT Rx Power
-                </span>
-                <span className="font-mono-telemetry font-semibold">
-                  {onu.oltRxPowerDbm !== null ? `${onu.oltRxPowerDbm.toFixed(2)} dBm` : '--'}
-                </span>
-              </div>
-              <div>
-                <span className="text-xs block" style={{ color: 'var(--text-secondary)' }}>
-                  Status Mentah OLT
-                </span>
-                <span className="font-mono-telemetry">{onu.rawStatus || '--'}</span>
-              </div>
-              <div className="col-span-2">
-                <span className="text-xs block" style={{ color: 'var(--text-secondary)' }}>
-                  Penyebab Down Terakhir (Last Down Cause)
-                </span>
-                <span className="font-mono-telemetry text-xs">{onu.lastDownCause || '--'}</span>
-              </div>
-            </div>
-          </section>
-
-          {onu.wanInterfaces.length > 0 && (
-            <section
-              className="rounded-md border p-3.5 space-y-2"
-              style={{ borderColor: 'var(--border-subtle)' }}
-            >
-              <h3 className="text-sm font-semibold">Interface WAN Terbaca di OLT</h3>
-              <div className="space-y-2">
-                {onu.wanInterfaces.map((wan) => (
-                  <div
-                    key={wan.wanIndex}
-                    className="rounded border p-2.5 text-xs space-y-1"
-                    style={{
-                      borderColor: 'var(--border-subtle)',
-                      backgroundColor: 'var(--bg-page)'
-                    }}
-                  >
-                    <div className="flex justify-between font-semibold">
-                      <span>
-                        WAN #{wan.wanIndex} ({wan.mode})
-                      </span>
-                      <span>{wan.status}</span>
-                    </div>
-                    <div className="font-mono-telemetry">
-                      IP: {wan.currentIp || '--'} | GW: {wan.currentGateway || '--'}
-                    </div>
-                    <div style={{ color: 'var(--text-secondary)' }}>
-                      VLAN: {wan.cvlan ?? '--'} | User: {wan.username || '--'}
-                      {wan.password
-                        ? ` | Pass: ${showPppoePassword ? wan.password : '••••••••'}`
-                        : ''}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
-          <OnuHistorySection onuId={onu.id} refreshKey={onu.updatedAt} />
-
-          <section
-            className="text-xs space-y-1 pt-2 border-t"
-            style={{ borderColor: 'var(--border-subtle)', color: 'var(--text-secondary)' }}
-          >
-            <div>Sinkronisasi data terakhir: {formatDateTime(onu.updatedAt)}</div>
-            <div>Update IP Remote terakhir: {formatDateTime(onu.wanIpUpdatedAt)}</div>
-            <div>Terakhir terpantau Online: {formatDateTime(onu.lastSeenAt)}</div>
-          </section>
-        </div>
+        )}
+        <p className="text-[13px] muted">Data diperbarui {timeAgo(onu.updatedAt)}.</p>
       </div>
-    </div>
+
+      <dl className="divide-y">
+        <Row label="ID ONU" copy={onu.onuKey}>
+          <span className="font-mono-telemetry">{onu.onuKey}</span>
+        </Row>
+        <Row label="SN modem" copy={onu.serialNumber}>
+          <span className="font-mono-telemetry">{onu.serialNumber || '-'}</span>
+        </Row>
+        <Row label="IP remote" copy={onu.remoteIp}>
+          <span className="font-mono-telemetry">{onu.remoteIp || '-'}</span>
+        </Row>
+        <Row label="Username PPPoE" copy={username}>
+          <span className="font-mono-telemetry break-all">{username || '-'}</span>
+        </Row>
+        {password && (
+          <div className="flex items-center gap-3 min-h-[42px] py-1.5">
+            <dt className="w-[132px] shrink-0 text-[13px] muted">Password PPPoE</dt>
+            <dd className="flex-1 min-w-0 text-sm font-mono-telemetry break-all">
+              {showPassword ? password : '\u2022'.repeat(8)}
+            </dd>
+            <button
+              type="button"
+              className="text-[13px] font-medium min-h-[32px]"
+              style={{ color: 'var(--accent-link)' }}
+              aria-pressed={showPassword}
+              onClick={() => setShowPassword((v) => !v)}
+            >
+              {showPassword ? 'Sembunyikan' : 'Tampilkan'}
+            </button>
+            <SecretCopy value={password} />
+          </div>
+        )}
+        {onu.description && onu.description !== onu.name && <Row label="Deskripsi">{onu.description}</Row>}
+      </dl>
+
+      <OnuHistorySection onuId={onu.id} refreshKey={onu.updatedAt} />
+
+      <details>
+        <summary className="text-sm font-medium min-h-[36px]">Detail teknis</summary>
+        <dl className="divide-y mt-1">
+          <Row label="Rx modem">{dbm(onu.rxPowerDbm)}</Row>
+          <Row label="Tx modem">{dbm(onu.txPowerDbm)}</Row>
+          <Row label="Rx di OLT">{dbm(onu.oltRxPowerDbm)}</Row>
+          <Row label="Status di OLT">{onu.rawStatus || '-'}</Row>
+          <Row label="Penyebab down">{onu.lastDownCause || '-'}</Row>
+          {onu.rawSnHex && (
+            <Row label="SN (hex)">
+              <span className="font-mono-telemetry break-all">{onu.rawSnHex}</span>
+            </Row>
+          )}
+          {onu.wanInterfaces.map((wan) => (
+            <Row key={wan.wanIndex} label={`WAN ${wan.wanIndex} (${wan.mode})`}>
+              {wan.status}, IP {wan.currentIp || '-'}, gateway {wan.currentGateway || '-'}, VLAN {wan.cvlan ?? '-'}
+              {wan.username && `, user ${wan.username}`}
+            </Row>
+          ))}
+          <Row label="Terakhir online">{time(onu.lastSeenAt)}</Row>
+          <Row label="Data diperbarui">{time(onu.updatedAt)}</Row>
+          <Row label="IP diperbarui">{time(onu.wanIpUpdatedAt)}</Row>
+        </dl>
+      </details>
+    </Drawer>
+  );
+}
+
+/** Like CopyButton, but never puts the password in a label or tooltip. */
+function SecretCopy({ value }: { value: string }) {
+  const [label, setLabel] = useState('Salin');
+  return (
+    <button
+      type="button"
+      className="text-[13px] font-medium min-h-[32px]"
+      style={{ color: 'var(--accent-link)' }}
+      aria-label={`${label} password PPPoE`}
+      onClick={async () => {
+        setLabel((await copyTextToClipboard(value)) ? 'Tersalin' : 'Gagal');
+        window.setTimeout(() => setLabel('Salin'), 1500);
+      }}
+    >
+      {label}
+    </button>
   );
 }

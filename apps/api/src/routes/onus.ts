@@ -2,6 +2,7 @@ import {
   classifyOpticalPower,
   onuHistoryQuerySchema,
   onuQuerySchema,
+  onuRestartSchema,
   type OltBrand,
   type OnuListResponse,
   type OnuRecord,
@@ -13,7 +14,7 @@ import type { FastifyInstance } from 'fastify';
 import type { AppDb } from '../db/client.js';
 import { olts, onus } from '../db/schema.js';
 import type { HistoryService } from '../services/history-service.js';
-import type { SyncService } from '../services/sync-service.js';
+import { RestartRefusedError, type SyncService } from '../services/sync-service.js';
 
 export function registerOnuRoutes(
   app: FastifyInstance,
@@ -110,7 +111,12 @@ export function registerOnuRoutes(
             : q.sortBy === 'updatedAt'
               ? onus.updatedAt
               : onus.onuKey;
-    const orderExpr = q.sortDir === 'desc' ? desc(sortCol) : asc(sortCol);
+    const dir = q.sortDir === 'desc' ? desc : asc;
+    // ONU keys are text; order by their numeric parts so 0/1/0:2 comes before 0/1/0:10.
+    const orderBy =
+      sortCol === onus.onuKey
+        ? [olts.name, onus.frame, onus.slot, onus.port, onus.onuNumber].map((col) => dir(col))
+        : [dir(sortCol)];
 
     const rows = await db
       .select({
@@ -122,7 +128,7 @@ export function registerOnuRoutes(
       .from(onus)
       .innerJoin(olts, eq(onus.oltId, olts.id))
       .where(fullWhere)
-      .orderBy(orderExpr, asc(onus.id))
+      .orderBy(...orderBy, asc(onus.id))
       .limit(q.pageSize)
       .offset(offset);
 
@@ -239,6 +245,27 @@ export function registerOnuRoutes(
       const msg = (err as Error).message;
       const statusCode = msg.includes('tidak ditemukan') ? 404 : 502;
       return reply.status(statusCode).send({ error: msg });
+    }
+  });
+
+  app.post('/api/onus/:id/restart', async (request, reply) => {
+    // CORS is open for reads; without this any website an operator visits could restart modems.
+    const { origin, host } = request.headers;
+    const allowedHosts = [host, request.headers['x-forwarded-host']];
+    if (origin && !allowedHosts.includes(origin.replace(/^https?:\/\//, ''))) {
+      return reply.status(403).send({ error: 'Restart hanya bisa dilakukan dari halaman NMS' });
+    }
+    const id = Number((request.params as { id: string }).id);
+    const parsed = onuRestartSchema.safeParse(request.body);
+    if (!Number.isInteger(id) || id <= 0 || !parsed.success) {
+      return reply.status(400).send({ error: 'Permintaan restart tidak valid' });
+    }
+    try {
+      await syncService.restartOnu(id, parsed.data.onuKey);
+      return { ok: true };
+    } catch (err) {
+      const statusCode = err instanceof RestartRefusedError ? err.statusCode : 502;
+      return reply.status(statusCode).send({ error: (err as Error).message });
     }
   });
 

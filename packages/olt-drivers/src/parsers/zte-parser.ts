@@ -1,5 +1,5 @@
 import { normalizeZteStatus, parseOnuKey, type OnuStatus, type WanInterfaceInfo } from '@nms-olt/shared';
-import type { DriverWanIpResult } from '../types.js';
+import type { DriverUnconfiguredOnu, DriverWanIpResult } from '../types.js';
 
 export const DEFAULT_ZTE_WAN_IP_TEMPLATE = 'show gpon remote-onu wan-ip gpon-onu_{pon}:{onu}';
 
@@ -161,13 +161,15 @@ export function parseZteOnuDetailOutput(raw: string): ZteOnuDetailParsed {
   };
 
   const ifaceMatch = /gpon[-_]onu[-_](\d{1,2}\/\d{1,2}\/\d{1,2}:\d{1,3})/i.exec(raw);
-  const name = getVal(/^Name:[ \t]*(.*)$/im);
-  const description = getVal(/^Description:[ \t]*(.*)$/im);
-  const serialNumber = getVal(/^Serial number:[ \t]*(.*)$/im);
+  const name = getVal(/^[ \t]*Name:[ \t]*(.*)$/im);
+  const description = getVal(/^[ \t]*Description:[ \t]*(.*)$/im);
+  const serialNumber = getVal(/^[ \t]*Serial number:[ \t]*(.*)$/im);
+  // "State: ready" precedes "Phase state: LOS" in real output; only the phase says if it is online.
   const phaseState =
-    getVal(/^(?:Phase state|Current state|ONU state|State|Status):[ \t]*(.*)$/im);
+    getVal(/^[ \t]*Phase state:[ \t]*(.*)$/im) ||
+    getVal(/^[ \t]*(?:Current state|ONU state|State|Status):[ \t]*(.*)$/im);
   const lastDownCauseRaw = getVal(
-    /^(?:Last down cause|Last offline reason|Offline reason|Power-off reason):[ \t]*(.*)$/im
+    /^[ \t]*(?:Last down cause|Last offline reason|Offline reason|Power-off reason):[ \t]*(.*)$/im
   );
   const lastDownCause = mapZteLastDownCause(lastDownCauseRaw);
 
@@ -204,6 +206,36 @@ export function parseZteOpticalOutput(raw: string): Map<string, number | null> {
   }
 
   return map;
+}
+
+/**
+ * Parses `show gpon onu uncfg` (C3xx: `gpon-onu_1/2/1:1  <SN>  unknown`) and
+ * `show pon onu uncfg` (C6xx: `gpon_olt-1/1/1  <model>  <SN>  <password>`).
+ * Throws on unrecognised output so a format change never looks like "no modems".
+ */
+export function parseZteUnconfiguredOutput(raw: string): DriverUnconfiguredOnu[] {
+  const found: DriverUnconfiguredOnu[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const match =
+      /^(?:x?g(?:s)?pon[-_](?:onu|olt)[-_])?(\d{1,2})\/(\d{1,2})\/(\d{1,2})(?::\d{1,3})?\s+(.*)$/i.exec(line.trim());
+    if (!match) continue;
+    const columns = match[4]!.split(/\s+/);
+    const snAt = columns.findIndex((c) => /^(?:[A-Z]{4}[0-9A-F]{8}|[0-9A-F]{16})$/i.test(c));
+    if (snAt < 0) continue;
+    // Only columns before the SN can be a model; the one after it may hold a password.
+    const model = columns.slice(0, snAt).join(' ');
+    found.push({
+      frame: Number(match[1]),
+      slot: Number(match[2]),
+      port: Number(match[3]),
+      serialNumber: columns[snAt]!.toUpperCase(),
+      model: model && !/^(?:n\/a|-+)$/i.test(model) ? model : null
+    });
+  }
+  if (found.length === 0 && !/no related information/i.test(raw)) {
+    throw new Error(`Keluaran daftar modem belum terkonfigurasi tidak dikenali: "${raw.slice(0, 120)}"`);
+  }
+  return found;
 }
 
 // ZTE C6xx Titan (1.3.6.1.4.1.3902.1082) & C3xx (1.3.6.1.4.1.3902.1012) SNMP OIDs

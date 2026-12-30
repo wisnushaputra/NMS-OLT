@@ -12,11 +12,13 @@ import { registerOltRoutes } from './routes/olts.js';
 import { registerOnuRoutes } from './routes/onus.js';
 import { registerPonStatusRoutes } from './routes/pon-status.js';
 import { registerSyncLogRoutes } from './routes/sync-logs.js';
+import { registerUnconfiguredRoutes } from './routes/unconfigured.js';
 import { HistoryService } from './services/history-service.js';
 import { OltPriorityQueue } from './services/olt-queue.js';
 import { OltRepository } from './services/olt-repository.js';
 import { SyncScheduler } from './services/scheduler.js';
 import { SyncService } from './services/sync-service.js';
+import { UnconfiguredService } from './services/unconfigured-service.js';
 
 export interface BuiltApp {
   app: FastifyInstance;
@@ -37,11 +39,14 @@ export async function buildApp(configOverrides: Partial<AppConfig> = {}): Promis
   const historyService = new HistoryService(dbCtx.db);
   const queue = new OltPriorityQueue();
   const syncService = new SyncService(dbCtx.db, oltRepo, queue, historyService);
+  const unconfiguredService = new UnconfiguredService(dbCtx.db, oltRepo, queue, syncService);
   const scheduler = new SyncScheduler(
     oltRepo,
     syncService,
     historyService,
-    config.syncConcurrency
+    config.syncConcurrency,
+    config.fullSyncIntervalSec * 1000,
+    unconfiguredService
   );
 
   const app = Fastify({ logger: false });
@@ -51,6 +56,7 @@ export async function buildApp(configOverrides: Partial<AppConfig> = {}): Promis
   registerPonStatusRoutes(app, dbCtx.db);
   registerDuplicateRoutes(app, dbCtx.db);
   registerOnuRoutes(app, dbCtx.db, syncService, historyService);
+  registerUnconfiguredRoutes(app, unconfiguredService);
   registerSyncLogRoutes(app, dbCtx.db, dbCtx.driver, config.syncConcurrency);
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));

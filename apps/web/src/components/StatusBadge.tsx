@@ -1,4 +1,5 @@
 import type { OnuStatus } from '@nms-olt/shared';
+import { STATUS_HINT } from './ui';
 
 interface StatusMeta {
   label: string;
@@ -72,7 +73,8 @@ export function StatusBadge({ status }: { status: OnuStatus }) {
   const meta = STATUS_META[status];
   return (
     <span
-      className="inline-flex items-center gap-1.5 text-xs font-semibold"
+      className="inline-flex items-center gap-1.5 text-[13px] font-medium whitespace-nowrap"
+      title={STATUS_HINT[status]}
       style={{ color: meta.fgVar }}
     >
       <StatusGlyph shape={meta.shape} />

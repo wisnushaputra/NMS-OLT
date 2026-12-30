@@ -14,7 +14,17 @@ export type OpticalHealth = 'normal' | 'warning' | 'critical' | 'unknown';
 
 export type SyncJobStatus = 'running' | 'success' | 'partial' | 'failed';
 
-export type SyncType = 'full' | 'wan_ip_batch' | 'single_onu';
+export const SYNC_TYPES = [
+  'full',
+  'status',
+  'wan_ip_batch',
+  'single_onu',
+  'onu_restart',
+  'unconfigured_scan',
+  'connection_test'
+] as const;
+
+export type SyncType = (typeof SYNC_TYPES)[number];
 
 export interface WanInterfaceInfo {
   wanIndex: number;
@@ -124,8 +134,40 @@ export interface SyncLogRecord {
   onuCount: number;
   durationMs: number | null;
   message: string | null;
+  /** Commands sent to the OLT, in order. Empty for simulators and for logs made before this existed. */
+  commands: string[];
   startedAt: string;
   finishedAt: string | null;
+}
+
+/** A modem an OLT sees on a PON port but that has not been provisioned yet. */
+export interface UnconfiguredOnuRecord {
+  id: number;
+  oltId: number;
+  oltName: string;
+  oltBrand: OltBrand;
+  ponKey: string;
+  serialNumber: string;
+  model: string | null;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  /** Set when this serial number is already provisioned somewhere, e.g. a modem that was moved. */
+  registeredAt: { oltId: number; oltName: string; onuKey: string; name: string; status: OnuStatus }[];
+}
+
+export interface UnconfiguredScanRecord {
+  oltId: number;
+  oltName: string;
+  /** False when the OLT is SNMP-only: discovery needs Telnet. */
+  supported: boolean;
+  /** Last successful scan. */
+  scannedAt: string | null;
+  error: string | null;
+}
+
+export interface UnconfiguredOnuResponse {
+  items: UnconfiguredOnuRecord[];
+  scans: UnconfiguredScanRecord[];
 }
 
 export interface ConnectionTestResult {
