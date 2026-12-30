@@ -42,6 +42,7 @@ Jaringan OLT Lokal (TCP 23 Telnet + UDP 161 SNMPv2c RO ke OLT ZTE & Huawei)
    ```bash
    curl -sSL https://dokploy.com/install.sh | sh
    ```
+
    Setelah selesai, buka panel Dokploy di `http://<IP_VM_LOKAL>:3000` dan buat akun admin Dokploy.
 
 ---
@@ -87,7 +88,9 @@ Untuk skala 10.000+ ONU dan akses beberapa staf NOC bersamaan, gunakan **Postgre
    ```text
    postgresql://nms:<PASSWORD_ANDA>@<NAMA_SERVICE_DB_INTERNAL>:5432/nms_olt
    ```
+
    > Penting: Gunakan **Internal Connection URL** (antar-container di jaringan Dokploy), bukan host `127.0.0.1`.
+   >
 
 *(Alternatif bila ingin tetap tanpa PostgreSQL terpisah: kosongkan `DATABASE_URL` dan pasang Volume Mount ke `/app/data` di container aplikasi agar PGlite tersimpan permanen. Namun untuk 10.000+ ONU, PostgreSQL sangat disarankan.)*
 
@@ -152,6 +155,7 @@ DB_POOL_MAX=20
 Ada dua cara mengakses dashboard NMS dari jaringan kantor/NOC:
 
 ### Opsi 1: Akses via Domain Internal / Reverse Proxy Traefik Dokploy (Direkomendasikan)
+
 1. Buka tab **Domains** pada `nms-olt-app`.
 2. Klik **Add Domain**:
    - **Host:** isi domain lokal Anda (mis. `nms.kantor.local` / DNS lokal MikroTik) atau domain wildcard seperti `nms.<IP_VM_ANDA>.nip.io` (contoh: `nms.192.168.10.50.nip.io`).
@@ -160,6 +164,7 @@ Ada dua cara mengakses dashboard NMS dari jaringan kantor/NOC:
 3. Simpan, dan setelah deploy selesai dashboard bisa dibuka lewat domain tersebut tanpa mengetik `:3001`.
 
 ### Opsi 2: Akses Langsung via IP VM + Port `3001`
+
 1. Buka tab **Advanced -> Ports** pada `nms-olt-app`.
 2. Tambahkan port mapping:
    - **Published Port:** `3001`
@@ -186,6 +191,7 @@ Ada dua cara mengakses dashboard NMS dari jaringan kantor/NOC:
    ```bash
    curl http://127.0.0.1:3001/api/health
    ```
+
    Pastikan output JSON menunjukkan `"ok":true` dan `"dbDriver":"postgres"`.
 4. **Uji konektivitas ke OLT dari dalam container:**
    Dari terminal VM, cek apakah container bisa menjangkau IP OLT:
@@ -193,6 +199,7 @@ Ada dua cara mengakses dashboard NMS dari jaringan kantor/NOC:
    docker ps --format "table {{.Names}}\t{{.Status}}"
    docker exec -it <NAMA_CONTAINER_NMS_OLT> sh -c "nc -zv -w 3 <IP_OLT_ZTE> 23"
    ```
+
    Jika `open` / berhasil tersambung, berarti jaringan container ke OLT sudah lancar.
 5. Buka URL dashboard di browser -> masuk ke menu **Daftar OLT** -> tambahkan unit OLT ZTE & Huawei -> klik **Uji Koneksi** -> lalu **Sync Sekarang**.
 
@@ -203,6 +210,7 @@ Ada dua cara mengakses dashboard NMS dari jaringan kantor/NOC:
 Pada Dokploy, **Provider `Git`** memicu auto-deploy melalui **Webhook URL**. Pilih cara sesuai kondisi jaringan VM Anda:
 
 ### Kondisi 1: Dokploy Punya Domain / URL Publik (atau Cloudflare Tunnel)
+
 Jika panel Dokploy bisa diakses dari internet:
 
 1. Di `nms-olt-app` pada Dokploy -> buka tab **General** (atau **Deployments**), aktifkan **Auto Deploy**, lalu salin **Webhook URL** (contoh: `https://dokploy.domainanda.com/api/deploy/<TOKEN>`).
@@ -214,6 +222,7 @@ Jika panel Dokploy bisa diakses dari internet:
 3. Setiap kali Anda menjalankan `git push origin main`, GitHub otomatis mengirim webhook dan Dokploy langsung men-deploy versi terbaru.
 
 ### Kondisi 2: VM Hanya Menggunakan IP Lokal LAN (Tidak Dibuka ke Internet)
+
 GitHub tidak dapat menembak webhook ke IP privat (`192.168.x.x` / `10.x.x.x`). Agar VM tetap aman tanpa membuka port ke internet, gunakan **cron polling** di VM yang memantau commit baru di GitHub lalu memanggil webhook Dokploy secara lokal:
 
 1. Di `nms-olt-app` pada Dokploy -> aktifkan **Auto Deploy** lalu salin **Webhook URL** lokalnya (mis. `http://127.0.0.1:3000/api/deploy/<TOKEN>`).
@@ -225,7 +234,7 @@ GitHub tidak dapat menembak webhook ke IP privat (`192.168.x.x` / `10.x.x.x`). A
 
    REPO_URL="https://github.com/wisnushaputra/NMS-OLT.git"
    BRANCH="main"
-   WEBHOOK_URL="http://127.0.0.1:3000/api/deploy/<GANTI_TOKEN_DOKPLOY>"
+   WEBHOOK_URL="http://172.16.3.239:3000/api/deploy/GusGmQKtNhryBDYV-TAgI"
    STATE_FILE="/var/tmp/nms-olt-last-sha"
 
    # Jika repo private, gunakan:
@@ -254,6 +263,7 @@ GitHub tidak dapat menembak webhook ke IP privat (`192.168.x.x` / `10.x.x.x`). A
    ```cron
    */2 * * * * /usr/local/bin/nms-auto-deploy.sh
    ```
+
    Setiap kali ada `git push origin main` baru, maksimal 2 menit kemudian Dokploy otomatis rebuild dan deploy aplikasi.
 
 ---
@@ -261,19 +271,23 @@ GitHub tidak dapat menembak webhook ke IP privat (`192.168.x.x` / `10.x.x.x`). A
 ## Backup & Pemecahan Masalah Umum
 
 ### 1. Jadwalkan Backup Database
+
 Di Dokploy pada service `nms-olt-db` -> buka tab **Backups** -> tambahkan jadwal backup otomatis harian (misalnya `0 2 * * *` jam 02:00 pagi) ke storage VM atau S3/MinIO lokal.
 
 ### 2. Container Tidak Bisa Telnet/SNMP ke OLT
+
 - Cek apakah IP container bentrok dengan IP OLT: jalankan `ip route` di VM dan `docker network inspect dokploy-network`.
 - Pastikan tidak ada firewall di VM (`ufw` / `iptables`) atau ACL di switch/OLT yang memblokir IP VM baru.
 - Ingat: akses OLT hanya membutuhkan koneksi **keluar** dari container menuju OLT pada **TCP 23** (Telnet) dan **UDP 161** (SNMP).
 
 ### 3. Data OLT dari Laptop Tidak Muncul di VM
+
 Database PGlite di laptop tersimpan lokal di `apps/api/data/pgdata` dan sengaja tidak di-push ke GitHub demi keamanan kredensial. Setelah aplikasi live di VM PostgreSQL, cukup daftarkan kembali OLT di menu **Daftar OLT** (otomatis terenkripsi dengan `APP_SECRET` baru milik VM) dan klik **Sync Sekarang** untuk menarik ulang seluruh ONU langsung dari OLT.
 
 ### 4. Tuning Kinerja 18 OLT / 10.000+ ONU
+
 - Default `SYNC_CONCURRENCY=4` mem-poll 4 OLT secara paralel tiap siklus scheduler agar CPU/network VM tidak melonjak sekaligus. Jika VM memakai 4+ vCPU dan jaringan lokal cepat, angka ini bisa dinaikkan ke `6` di tab **Environment**.
 - **Restart modem** adalah satu-satunya perintah tulis yang dikirim aplikasi ke OLT (`pon-onu-mng` + `reboot` di ZTE, `ont reset` di Huawei). Akun Telnet perlu hak untuk perintah itu. Selama aplikasi belum punya login, batasi akses jaringannya karena siapa pun yang bisa membuka halaman bisa me-restart modem.
 - **Riwayat sync** (Daftar OLT) mencatat setiap command Telnet dan SNMP yang dikirim aplikasi ke OLT, tanpa username dan password, selama 30 hari.
 - Pada mode Hybrid/SNMP, **Interval Sync** tiap OLT hanya membaca status ONU (disarankan `180` detik). Nama, SN, dan redaman dibaca lewat sync penuh tiap `FULL_SYNC_INTERVAL_SEC` (default `900` detik).
-- Jika ada OLT yang SNMP-nya aktif (seperti ZTE dengan community RO), gunakan `Sync Mode: Hybrid (SNMP + Telnet)` agar polling status & redaman cepat via SNMP dan Telnet hanya dipakai saat tombol Cek Live, Sync, Pindai sekarang, Uji koneksi, atau Restart ditekan.
+- Jika ada OLT yang SNMP-nya aktif (seperti ZTE dengan community RO), gunakan `Sync Mode: Hybrid (SNMP + Telnet)` agar polling status & redaman cepat via SNMP dan Telnet hanya menangani pengambilan IP Remote / PPPoE.
