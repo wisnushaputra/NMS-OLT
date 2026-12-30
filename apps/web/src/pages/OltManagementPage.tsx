@@ -193,6 +193,7 @@ export function OltManagementPage({
                       : olt.lastSyncAt
                         ? `Sync ${timeAgo(olt.lastSyncAt)}`
                         : 'Belum pernah sync'}
+                    {olt.enabled && olt.syncMode === 'telnet_only' && ', hanya lewat tombol Sync'}
                   </p>
                 </div>
                 <div className="flex gap-2">

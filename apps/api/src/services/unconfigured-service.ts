@@ -3,7 +3,7 @@ import type { OltBrand, OnuStatus, UnconfiguredOnuResponse } from '@nms-olt/shar
 import { and, asc, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import type { AppDb } from '../db/client.js';
 import { olts, onus, unconfiguredOnus, unconfiguredScans } from '../db/schema.js';
-import type { OltPriorityQueue, QueuePriority } from './olt-queue.js';
+import type { OltPriorityQueue } from './olt-queue.js';
 import type { OltRepository } from './olt-repository.js';
 import type { SyncService } from './sync-service.js';
 
@@ -24,10 +24,10 @@ export class UnconfiguredService {
   ) {}
 
   /** Scans one OLT. Failures are stored for display and keep the previous list. */
-  scanOlt(oltId: number, priority: QueuePriority = 'LOW'): Promise<void> {
+  scanOlt(oltId: number): Promise<void> {
     const running = this.activeScans.get(oltId);
     if (running) return running;
-    const scan = this.runScan(oltId, priority).finally(() => this.activeScans.delete(oltId));
+    const scan = this.runScan(oltId).finally(() => this.activeScans.delete(oltId));
     this.activeScans.set(oltId, scan);
     return scan;
   }
@@ -39,17 +39,15 @@ export class UnconfiguredService {
       : (await this.oltRepo.listSummaries()).filter((o) => o.enabled).map((o) => o.id);
     const worker = async () => {
       for (let id = targets.shift(); id !== undefined; id = targets.shift()) {
-        await this.scanOlt(id, 'HIGH');
+        await this.scanOlt(id);
       }
     };
     await Promise.all(Array.from({ length: MANUAL_SCAN_CONCURRENCY }, worker));
   }
 
-  private async runScan(oltId: number, priority: QueuePriority): Promise<void> {
+  private async runScan(oltId: number): Promise<void> {
     const row = await this.oltRepo.getRowById(oltId);
     if (!row || row.syncMode === 'snmp_only') return;
-    // The scheduler must not keep retrying credentials the OLT rejected; an operator may.
-    if (priority === 'LOW' && (await this.syncService.isTelnetPaused(oltId))) return;
 
     const startedAt = new Date();
     const commands: string[] = [];
@@ -63,9 +61,10 @@ export class UnconfiguredService {
     try {
       const driver = this.driverFactory(this.oltRepo.toDriverConfig(row));
       if (!driver.fetchUnconfiguredOnus) return;
-      const found = await this.queue.enqueue(oltId, priority, () =>
+      const found = await this.queue.enqueue(oltId, 'HIGH', () =>
         traceCommands(commands, () => driver.fetchUnconfiguredOnus!())
       );
+      this.syncService.noteTelnetOk(oltId);
       const now = new Date();
       const bySn = new Map(found.map((f) => [f.serialNumber, f]));
 

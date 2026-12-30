@@ -293,7 +293,15 @@ export function OltFormModal({ open, editingOlt, onClose, onSubmit, onDelete }: 
             >
               <summary className="text-sm font-medium min-h-[32px]">Pengaturan lanjutan</summary>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3">
-                <Field id="olt-sync-mode" label="Cara mengambil data">
+                <Field
+                  id="olt-sync-mode"
+                  label="Cara mengambil data"
+                  hint={
+                    syncMode === 'telnet_only'
+                      ? 'Tanpa sync otomatis. Data hanya diperbarui saat Anda menekan Sync atau Cek Live.'
+                      : undefined
+                  }
+                >
                   <select
                     id="olt-sync-mode"
                     value={syncMode}
@@ -337,7 +345,7 @@ export function OltFormModal({ open, editingOlt, onClose, onSubmit, onDelete }: 
                     onChange={(e) => setEnableBgWanIp(e.target.checked)}
                     className="w-4 h-4"
                   />
-                  Baca IP remote ONU secara bertahap
+                  Baca IP remote saat menekan Sync (10 ONU per klik)
                 </label>
               </div>
             </details>

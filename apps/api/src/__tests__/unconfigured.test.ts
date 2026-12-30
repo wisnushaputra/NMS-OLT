@@ -82,15 +82,32 @@ describe('UnconfiguredService', () => {
     ]);
   });
 
-  it('stops unattended scans after a rejected login, but still allows a manual one', async () => {
+  it('lets an operator scan again after a rejected login', async () => {
     const { addOlt, fetch, service } = await setup();
     const a = await addOlt('OLT-A', 'hybrid');
-    fetch.mockRejectedValue(new TelnetAuthError('ditolak'));
-    await service.scanOlt(a.id);
-    await service.scanOlt(a.id);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockRejectedValueOnce(new TelnetAuthError('ditolak')).mockResolvedValueOnce([]);
     await service.scanNow(a.id);
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect((await service.list()).scans[0]?.error).toMatch(/ditolak/);
+    await service.scanNow(a.id);
+    expect((await service.list()).scans[0]?.error).toBeNull();
+  });
+
+  it('reads new modems and remote IPs on a manual sync, but not when SNMP failed', async () => {
+    const { addOlt } = await setup();
+    const a = await addOlt('SIM', 'mock');
+    const wan = vi.spyOn(built.syncService, 'runWanIpBatch');
+    const sync = () => built.app.inject({ method: 'POST', url: `/api/olts/${a.id}/sync` });
+    expect((await sync()).statusCode).toBe(200);
+    const list = await built.app.inject({ method: 'GET', url: '/api/unconfigured-onus' });
+    expect((JSON.parse(list.body) as UnconfiguredOnuResponse).items.length).toBeGreaterThan(0);
+    expect(wan).toHaveBeenCalledWith(a.id);
+
+    wan.mockClear();
+    vi.spyOn(built.syncService, 'syncOltInventory').mockResolvedValue({
+      ok: false, onuCount: 0, protocolUsed: 'hybrid', durationMs: 1, message: 'timeout'
+    });
+    await sync();
+    expect(wan).not.toHaveBeenCalled();
   });
 
   it('serves the list and a manual scan over HTTP', async () => {

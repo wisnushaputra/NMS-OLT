@@ -31,19 +31,20 @@ Browser hanya membaca database. OLT dihubungi oleh penjadwal, atau saat operator
 |---|---|---|
 | Status ONU | Setiap jeda cek status OLT (disarankan 180 detik) | SNMP |
 | Sync penuh: nama, SN, status, redaman | Setiap `FULL_SYNC_INTERVAL_SEC`, bawaan 15 menit | SNMP |
-| Modem baru | Setelah setiap sync yang berhasil | Telnet |
-| IP remote | 10 ONU per putaran, hanya yang belum punya IP | Telnet |
+| Modem baru | Hanya saat tombol Sync atau Pindai sekarang ditekan | Telnet |
+| IP remote | Hanya saat Cek Live (satu ONU) atau Sync (10 ONU yang belum punya IP) | Telnet |
 | Hapus riwayat lama | Sekali sehari, data di atas 30 hari | |
 
-OLT dengan mode Telnet saja memakai Telnet untuk sync, dan setiap sync adalah sync penuh. ONU tanpa IP, misalnya mode bridge, ditanya ulang paling cepat setiap satu jam.
+Penjadwal tidak pernah memakai Telnet. Karena itu OLT dengan mode Telnet saja tidak punya sync otomatis, dan datanya hanya diperbarui lewat tombol Sync atau Cek Live. ONU tanpa IP, misalnya mode bridge, ditanya ulang paling cepat setiap satu jam.
 
 ## Agar OLT tidak terbebani
 
-- **Satu tugas Telnet per OLT.** Semua tugas Telnet masuk antrean per OLT. Permintaan operator didahulukan dari tugas otomatis, tetapi tidak menghentikan tugas yang sedang berjalan.
+- **Telnet hanya lewat tombol.** Login Telnet memakai sesi OLT yang jumlahnya terbatas dan memperlambat login operator, jadi tugas otomatis hanya memakai SNMP.
+- **Satu tugas Telnet per OLT.** Semua tugas Telnet masuk antrean per OLT. Cek Live dan Restart didahulukan dari pembacaan IP remote, tetapi tidak menghentikan tugas yang sedang berjalan.
 - **Status dan redaman dipisah.** Status cepat dibaca dan sering. Redaman lambat karena OLT menanyai setiap modem, jadi lebih jarang. ONU yang baru kembali online langsung dibaca redamannya.
 - **Jadwal disebar.** Sync penuh tiap OLT punya waktu berbeda, sehingga tidak menumpuk.
 - **Memberi jalan ke operator.** Tugas otomatis menunda diri setelah Cek Live, paling lama satu jeda tambahan.
-- **Akun yang ditolak tidak dicoba terus.** Telnet otomatis dijeda sampai kredensial diperbarui atau Uji koneksi berhasil, agar akun tidak dikunci OLT.
+- **Akun yang ditolak tidak dicoba terus.** Pembacaan IP remote dijeda sampai kredensial diperbarui atau login berhasil, agar akun tidak dikunci OLT.
 
 ## Perlindungan data
 

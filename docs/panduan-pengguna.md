@@ -69,7 +69,7 @@ Tekan **Topologi** untuk melihat susunan OLT, slot, dan port sebagai diagram.
 
 Daftar modem yang terpasang di port PON tetapi belum didaftarkan di OLT, lengkap dengan OLT dan port tempatnya terdeteksi. Kolom **Sudah terdaftar di** terisi bila SN yang sama masih terdaftar di tempat lain, biasanya karena modem dipindah.
 
-Daftar diperbarui bersama sync otomatis. Tekan **Pindai sekarang** setelah teknisi memasang modem. Konfigurasi modemnya tetap dilakukan di OLT, bukan dari aplikasi ini.
+Daftar **tidak** diperbarui otomatis. Tekan **Pindai sekarang** setelah teknisi memasang modem, atau **Sync** pada OLT-nya. Konfigurasi modemnya tetap dilakukan di OLT, bukan dari aplikasi ini.
 
 ## Duplikat
 

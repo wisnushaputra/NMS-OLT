@@ -2,12 +2,13 @@ import type { OltSummary } from '@nms-olt/shared';
 import { HistoryService } from './history-service.js';
 import { OltRepository } from './olt-repository.js';
 import { SyncService } from './sync-service.js';
-import type { UnconfiguredService } from './unconfigured-service.js';
 
 const PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
-const WAN_IP_BATCH_SIZE = 10;
-
+/**
+ * Unattended work is SNMP only. Telnet logins take up the OLT's few sessions and slow down
+ * operators' own logins, so they only happen when someone presses a button.
+ */
 export class SyncScheduler {
   private timer: NodeJS.Timeout | null = null;
   private lastPruneMs = 0;
@@ -21,8 +22,7 @@ export class SyncScheduler {
     private readonly syncService: SyncService,
     private readonly historyService: HistoryService,
     concurrency = 4,
-    private readonly fullSyncIntervalMs = 15 * 60 * 1000,
-    private readonly unconfiguredService?: UnconfiguredService
+    private readonly fullSyncIntervalMs = 15 * 60 * 1000
   ) {
     this.freeWorkers = Math.max(1, Math.floor(concurrency));
   }
@@ -48,7 +48,7 @@ export class SyncScheduler {
     const lastSyncMs = (olt: OltSummary) =>
       olt.lastSyncAt ? new Date(olt.lastSyncAt).getTime() : 0;
     const olts = (await this.oltRepo.listSummaries())
-      .filter((olt) => olt.enabled && !this.busy.has(olt.id))
+      .filter((olt) => olt.enabled && olt.syncMode !== 'telnet_only' && !this.busy.has(olt.id))
       .sort((a, b) => lastSyncMs(a) - lastSyncMs(b));
 
     await Promise.all(
@@ -82,13 +82,7 @@ export class SyncScheduler {
     if (sinceLastMs < 2 * intervalMs && this.syncService.hasRecentLiveRefresh(olt.id)) return;
 
     if (sinceLastMs >= intervalMs) {
-      if (olt.syncMode === 'telnet_only' && (await this.syncService.isTelnetPaused(olt.id))) return;
-      const result = await this.syncService.syncOltScheduled(olt.id, this.fullSyncIntervalMs);
-      if (!result.ok) return;
-      await this.unconfiguredService?.scanOlt(olt.id);
-    }
-    if (olt.enableBgWanIp && olt.syncMode !== 'snmp_only' && olt.syncMode !== 'mock') {
-      await this.syncService.runWanIpBatch(olt.id, WAN_IP_BATCH_SIZE);
+      await this.syncService.syncOltScheduled(olt.id, this.fullSyncIntervalMs);
     }
   }
 

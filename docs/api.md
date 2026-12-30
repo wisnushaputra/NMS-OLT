@@ -19,7 +19,7 @@ Bila gagal, jawabannya `{ "error": "..." }`. Kesalahan isian (400) biasanya juga
 | PATCH | `/api/olts/:id` | Ubah sebagian data OLT |
 | DELETE | `/api/olts/:id` | Hapus OLT beserta data ONU-nya |
 | POST | `/api/olts/:id/test` | Uji SNMP dan Telnet |
-| POST | `/api/olts/:id/sync` | Sync penuh. Menunggu sampai selesai, bisa sekitar satu menit untuk OLT besar. |
+| POST | `/api/olts/:id/sync` | Sync penuh, lalu membaca modem baru dan IP remote lewat Telnet. Menunggu sampai semuanya selesai, bisa 1 sampai 3 menit untuk OLT besar. |
 | GET | `/api/olts/pon-status` | Kesehatan port PON. Filter: `oltId`, `brand`, `ponHealth` (`PON_DOWN`, `DEGRADED`, `HEALTHY`) |
 | POST | `/api/olts/seed-mock` | Tambah tiga OLT simulator. Jangan dipakai di production. |
 

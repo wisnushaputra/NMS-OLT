@@ -2,11 +2,13 @@ import { createOltSchema, updateOltSchema } from '@nms-olt/shared';
 import type { FastifyInstance } from 'fastify';
 import type { OltRepository } from '../services/olt-repository.js';
 import type { SyncService } from '../services/sync-service.js';
+import type { UnconfiguredService } from '../services/unconfigured-service.js';
 
 export function registerOltRoutes(
   app: FastifyInstance,
   oltRepo: OltRepository,
-  syncService: SyncService
+  syncService: SyncService,
+  unconfiguredService: UnconfiguredService
 ): void {
   app.get('/api/olts', async () => {
     const items = await oltRepo.listSummaries();
@@ -76,6 +78,11 @@ export function registerOltRoutes(
     }
     try {
       const result = await syncService.syncOltInventory(id);
+      // The scheduler never uses Telnet, so a manual sync is what reads the Telnet-only data.
+      if (result.ok && result.protocolUsed !== 'skipped') {
+        await unconfiguredService.scanOlt(id);
+        await syncService.runWanIpBatch(id);
+      }
       return result;
     } catch (err) {
       return reply.status(404).send({ error: (err as Error).message });

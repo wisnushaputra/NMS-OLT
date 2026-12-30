@@ -75,7 +75,7 @@ export class SyncService {
   /** OLT id -> last Cek Live activity. */
   private readonly lastLiveRefreshMs = new Map<number, number>();
   private readonly lastRestartMs = new Map<number, number>();
-  /** OLT id -> credentials the OLT rejected; unattended Telnet stays off until they change. */
+  /** OLT id -> credentials the OLT rejected; IP reads are skipped until a login works or they change. */
   private readonly rejectedTelnetCreds = new Map<number, string>();
 
   constructor(
@@ -95,18 +95,16 @@ export class SyncService {
     return this.rejectedTelnetCreds.get(row.id) === telnetCredentialKey(row);
   }
 
-  /** Turns an error into a log message, pausing unattended Telnet if the login was rejected. */
+  /** Turns an error into a log message, remembering a rejected login. */
   noteTelnetError(row: OltRow, err: unknown): string {
     const message = (err as Error).message;
     if (!(err instanceof TelnetAuthError)) return message;
     this.rejectedTelnetCreds.set(row.id, telnetCredentialKey(row));
-    return `${message}. Telnet otomatis dijeda agar akun tidak dikunci OLT; perbarui kredensial Telnet atau jalankan Uji Koneksi.`;
+    return `${message}. Pembacaan IP remote dijeda agar akun tidak dikunci OLT; perbarui kredensial Telnet atau jalankan Uji Koneksi.`;
   }
 
-  /** True when unattended Telnet logins must not be attempted for this OLT. */
-  async isTelnetPaused(oltId: number): Promise<boolean> {
-    const row = await this.oltRepo.getRowById(oltId);
-    return row !== null && this.isTelnetRejected(row);
+  noteTelnetOk(oltId: number): void {
+    this.rejectedTelnetCreds.delete(oltId);
   }
 
   async testConnection(oltId: number): Promise<ConnectionTestResult> {
@@ -120,7 +118,7 @@ export class SyncService {
     const result = await this.queue.enqueue(oltId, 'HIGH', () =>
       traceCommands(commands, () => driver.testConnection())
     );
-    if (result.telnetOk) this.rejectedTelnetCreds.delete(oltId);
+    if (result.telnetOk) this.noteTelnetOk(oltId);
     await this.logActivity({
       oltId,
       syncType: 'connection_test',

@@ -625,7 +625,7 @@ describe('PGlite Drizzle schema & OltRepository', () => {
       expect((await t.rows())[0]?.remoteIp).toBeNull();
     });
 
-    it('stops background Telnet after a rejected login until credentials change or a test succeeds', async () => {
+    it('stops reading IPs over Telnet after a rejected login until credentials change or a test succeeds', async () => {
       const t = await setup();
       await t.sync({ ...online, remoteIp: null, wanInterfaces: [] });
       const batch = t.driver.fetchWanIpBatch;
@@ -635,7 +635,6 @@ describe('PGlite Drizzle schema & OltRepository', () => {
       await run();
       await run();
       expect(batch).toHaveBeenCalledTimes(1);
-      expect(await t.service.isTelnetPaused(t.olt.id)).toBe(true);
       const logs = await t.ctx.db.select().from(syncLogs).where(eq(syncLogs.status, 'failed'));
       expect(logs).toHaveLength(1);
       expect(logs[0]?.message).toMatch(/dijeda/);
@@ -650,7 +649,7 @@ describe('PGlite Drizzle schema & OltRepository', () => {
       expect(batch).toHaveBeenCalledTimes(3);
     });
 
-    it('keeps retrying background Telnet after a non-login failure', async () => {
+    it('keeps reading IPs over Telnet after a non-login failure', async () => {
       const t = await setup();
       await t.sync({ ...online, remoteIp: null, wanInterfaces: [] });
       t.driver.fetchWanIpBatch.mockRejectedValue(new Error('Telnet connection timeout'));

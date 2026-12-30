@@ -131,7 +131,7 @@ export function UnconfiguredPage({
 
       {data && data.scans.length > 0 && items.length === 0 && (
         <Empty title={verified.length > 0 ? 'Tidak ada modem yang menunggu' : 'Belum ada hasil pemindaian'}>
-          {verified.length > 0 && <p>{verified.length} OLT sudah dipindai. Pemindaian diulang otomatis setiap sync.</p>}
+          {verified.length > 0 && <p>{verified.length} OLT sudah dipindai. Tekan Pindai sekarang untuk memeriksa lagi.</p>}
         </Empty>
       )}
 

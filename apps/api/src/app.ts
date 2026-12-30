@@ -45,14 +45,13 @@ export async function buildApp(configOverrides: Partial<AppConfig> = {}): Promis
     syncService,
     historyService,
     config.syncConcurrency,
-    config.fullSyncIntervalSec * 1000,
-    unconfiguredService
+    config.fullSyncIntervalSec * 1000
   );
 
   const app = Fastify({ logger: false });
   await app.register(cors, { origin: true });
 
-  registerOltRoutes(app, oltRepo, syncService);
+  registerOltRoutes(app, oltRepo, syncService, unconfiguredService);
   registerPonStatusRoutes(app, dbCtx.db);
   registerDuplicateRoutes(app, dbCtx.db);
   registerOnuRoutes(app, dbCtx.db, syncService, historyService);

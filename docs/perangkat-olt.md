@@ -5,8 +5,8 @@
 | Mode | Yang didapat | Batasan |
 |---|---|---|
 | **SNMP dan Telnet** (`hybrid`, disarankan) | Semua fitur | Perlu keduanya aktif |
-| **SNMP saja** (`snmp_only`) | Status, nama, SN, redaman | Tanpa IP remote berkala, Modem Baru, dan Restart |
-| **Telnet saja** (`telnet_only`) | Semua fitur, lebih lambat | Di ZTE, sync hanya mendapat status dan redaman. Nama dan SN terisi setelah Cek Live. |
+| **SNMP saja** (`snmp_only`) | Status, nama, SN, redaman | Tanpa Modem Baru, IP remote saat Sync, dan Restart |
+| **Telnet saja** (`telnet_only`) | Semua fitur, lebih lambat | Tanpa sync otomatis. Di ZTE, sync hanya mendapat status dan redaman. Nama dan SN terisi setelah Cek Live. |
 | **Simulator** (`mock`) | Data contoh | Tidak menghubungi OLT |
 
 Cek Live tetap memakai Telnet, jadi akun Telnet diperlukan untuk memakainya.

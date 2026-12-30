@@ -4,10 +4,9 @@ import type { OltRepository } from '../services/olt-repository.js';
 import { SyncScheduler } from '../services/scheduler.js';
 import type { SyncService } from '../services/sync-service.js';
 
-async function tick(opts: { live: boolean; lastSyncAgoSec: number }) {
+async function tick(opts: { live: boolean; lastSyncAgoSec: number; syncMode?: string }) {
   const sync = {
     hasRecentLiveRefresh: () => opts.live,
-    isTelnetPaused: async () => false,
     syncOltScheduled: vi.fn().mockResolvedValue({ ok: true }),
     runWanIpBatch: vi.fn().mockResolvedValue(0)
   };
@@ -15,7 +14,7 @@ async function tick(opts: { live: boolean; lastSyncAgoSec: number }) {
     id: 1,
     name: 'OLT',
     enabled: true,
-    syncMode: 'hybrid',
+    syncMode: opts.syncMode ?? 'hybrid',
     enableBgWanIp: true,
     pollIntervalSec: 300,
     lastSyncAt: new Date(Date.now() - opts.lastSyncAgoSec * 1000).toISOString()
@@ -31,7 +30,12 @@ async function tick(opts: { live: boolean; lastSyncAgoSec: number }) {
 describe('SyncScheduler', () => {
   it('leaves an OLT alone while someone is using Cek Live on it', async () => {
     expect(await tick({ live: true, lastSyncAgoSec: 310 })).toEqual({ full: 0, wan: 0 });
-    expect(await tick({ live: false, lastSyncAgoSec: 310 })).toEqual({ full: 1, wan: 1 });
+    expect(await tick({ live: false, lastSyncAgoSec: 310 })).toEqual({ full: 1, wan: 0 });
+  });
+
+  it('never uses Telnet on its own', async () => {
+    expect(await tick({ live: false, lastSyncAgoSec: 30 })).toEqual({ full: 0, wan: 0 });
+    expect(await tick({ live: false, lastSyncAgoSec: 9999, syncMode: 'telnet_only' })).toEqual({ full: 0, wan: 0 });
   });
 
   it('does not postpone a sync beyond twice the poll interval', async () => {
